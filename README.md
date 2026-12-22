@@ -163,3 +163,91 @@ When `ENABLE_EVAL_HOOKS=false`, the same request returns HTTP `404` before reque
   }
 }
 ```
+
+## Day 2 API Verification
+
+These commands use Bash syntax (including Git Bash on Windows). Set the API tokens and IDs from provisioned test actors or the Day 1 eval actors endpoint. The webhook secret must match the server's `PAYMENT_WEBHOOK_SECRET`; do not commit its value.
+
+```bash
+export CUSTOMER_TOKEN="<CUSTOMER_JWT>"
+export RESTAURANT_TOKEN="<RESTAURANT_JWT>"
+export RESTAURANT_ID="<RESTAURANT_USER_UUID>"
+export PAYMENT_WEBHOOK_SECRET="<SAME_VALUE_AS_SERVER_PAYMENT_WEBHOOK_SECRET>"
+```
+
+### Create and Replay an Order
+
+Use the same key and payload to verify the cached response. Reusing the key with a different payload must return HTTP `409` with `IDEMPOTENCY_KEY_REUSED`.
+
+```bash
+ORDER_BODY=$(printf '{"restaurant_id":"%s","total":25.50}' "$RESTAURANT_ID")
+IDEMPOTENCY_KEY="tomato-day2-$(date +%s)"
+
+curl --include \
+  -X POST "$BASE_URL/api/orders" \
+  -H "Authorization: Bearer $CUSTOMER_TOKEN" \
+  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
+  -H "Content-Type: application/json" \
+  --data "$ORDER_BODY"
+
+curl --include \
+  -X POST "$BASE_URL/api/orders" \
+  -H "Authorization: Bearer $CUSTOMER_TOKEN" \
+  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
+  -H "Content-Type: application/json" \
+  --data "$ORDER_BODY"
+
+CONFLICT_BODY=$(printf '{"restaurant_id":"%s","total":26.00}' "$RESTAURANT_ID")
+curl --include \
+  -X POST "$BASE_URL/api/orders" \
+  -H "Authorization: Bearer $CUSTOMER_TOKEN" \
+  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
+  -H "Content-Type: application/json" \
+  --data "$CONFLICT_BODY"
+```
+
+Copy the `id` from the first `201` response into `ORDER_ID` before continuing:
+
+```bash
+export ORDER_ID="<ORDER_UUID_FROM_CREATE_RESPONSE>"
+```
+
+On a still-`PLACED` order whose payment is pending, acceptance must fail with HTTP `409` and `PAYMENT_REQUIRED`:
+
+```bash
+curl --include \
+  -X POST "$BASE_URL/api/orders/$ORDER_ID/status" \
+  -H "Authorization: Bearer $RESTAURANT_TOKEN" \
+  -H "Content-Type: application/json" \
+  --data '{"status":"ACCEPTED"}'
+```
+
+### Sign and Replay a Payment Webhook
+
+Node.js 18 or newer is required for the built-in `fetch`. This one-liner uses a fresh event ID per run, signs the exact serialized body bytes, posts it twice to check duplicate handling, then posts an invalid signature (expected HTTP `401`, `INVALID_WEBHOOK_SIGNATURE`).
+
+```bash
+node -e 'const crypto=require("node:crypto");const body=JSON.stringify({id:`tomato-day2-payment-${Date.now()}`,type:"payment.succeeded",data:{order_id:process.env.ORDER_ID,amount:25.5}});const t=Math.floor(Date.now()/1000);const sig=`t=${t},v1=${crypto.createHmac("sha256",process.env.PAYMENT_WEBHOOK_SECRET).update(Buffer.concat([Buffer.from(`${t}.`),Buffer.from(body)])).digest("hex")}`;const url=`${process.env.BASE_URL}/api/payments/webhook`;(async()=>{for(const [label,signature] of [["valid",sig],["duplicate",sig],["invalid",`t=${t},v1=${"0".repeat(64)}`]]){const response=await fetch(url,{method:"POST",headers:{"content-type":"application/json","x-signature":signature},body});console.log(label,response.status,await response.text())}})().catch(console.error)'
+```
+
+The first webhook response marks the payment `SUCCEEDED`; the replay returns `{ "received": true, "duplicate": true }`. After that, the restaurant can perform the legal transitions. The final request is deliberately illegal and must return HTTP `409` with `INVALID_STATE_TRANSITION`.
+
+```bash
+curl --include \
+  -X POST "$BASE_URL/api/orders/$ORDER_ID/status" \
+  -H "Authorization: Bearer $RESTAURANT_TOKEN" \
+  -H "Content-Type: application/json" \
+  --data '{"status":"ACCEPTED"}'
+
+curl --include \
+  -X POST "$BASE_URL/api/orders/$ORDER_ID/status" \
+  -H "Authorization: Bearer $RESTAURANT_TOKEN" \
+  -H "Content-Type: application/json" \
+  --data '{"status":"READY"}'
+
+curl --include \
+  -X POST "$BASE_URL/api/orders/$ORDER_ID/status" \
+  -H "Authorization: Bearer $RESTAURANT_TOKEN" \
+  -H "Content-Type: application/json" \
+  --data '{"status":"ACCEPTED"}'
+```

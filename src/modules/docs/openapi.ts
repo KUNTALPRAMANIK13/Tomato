@@ -232,7 +232,12 @@ export const openApiDocument = {
             in: "header",
             name: "Idempotency-Key",
             required: true,
-            schema: { type: "string", minLength: 1, maxLength: 255 },
+            schema: {
+              type: "string",
+              minLength: 1,
+              maxLength: 255,
+              pattern: ".*\\S.*",
+            },
           },
         ],
         requestBody: {
@@ -253,7 +258,8 @@ export const openApiDocument = {
             },
           },
           "400": {
-            description: "Invalid request or missing Idempotency-Key",
+            description:
+              "VALIDATION_ERROR, INVALID_JSON, IDEMPOTENCY_KEY_REQUIRED, or INVALID_IDEMPOTENCY_KEY",
             content: {
               "application/json": {
                 schema: { $ref: "#/components/schemas/Error" },
@@ -261,7 +267,7 @@ export const openApiDocument = {
             },
           },
           "401": {
-            description: "Authentication required",
+            description: "UNAUTHORIZED",
             content: {
               "application/json": {
                 schema: { $ref: "#/components/schemas/Error" },
@@ -269,7 +275,7 @@ export const openApiDocument = {
             },
           },
           "403": {
-            description: "Customer role required",
+            description: "FORBIDDEN (customer role required)",
             content: {
               "application/json": {
                 schema: { $ref: "#/components/schemas/Error" },
@@ -277,7 +283,7 @@ export const openApiDocument = {
             },
           },
           "404": {
-            description: "Restaurant not found",
+            description: "RESTAURANT_NOT_FOUND",
             content: {
               "application/json": {
                 schema: { $ref: "#/components/schemas/Error" },
@@ -285,7 +291,16 @@ export const openApiDocument = {
             },
           },
           "409": {
-            description: "IDEMPOTENCY_KEY_REUSED",
+            description:
+              "IDEMPOTENCY_KEY_REUSED or IDEMPOTENCY_REQUEST_INCOMPLETE",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/Error" },
+              },
+            },
+          },
+          "500": {
+            description: "INTERNAL_ERROR",
             content: {
               "application/json": {
                 schema: { $ref: "#/components/schemas/Error" },
@@ -316,8 +331,16 @@ export const openApiDocument = {
               },
             },
           },
+          "400": {
+            description: "VALIDATION_ERROR (invalid order UUID)",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/Error" },
+              },
+            },
+          },
           "401": {
-            description: "Authentication required",
+            description: "UNAUTHORIZED",
             content: {
               "application/json": {
                 schema: { $ref: "#/components/schemas/Error" },
@@ -325,7 +348,7 @@ export const openApiDocument = {
             },
           },
           "403": {
-            description: "The user does not own or have access to the order",
+            description: "FORBIDDEN",
             content: {
               "application/json": {
                 schema: { $ref: "#/components/schemas/Error" },
@@ -333,7 +356,15 @@ export const openApiDocument = {
             },
           },
           "404": {
-            description: "Order not found",
+            description: "ORDER_NOT_FOUND",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/Error" },
+              },
+            },
+          },
+          "500": {
+            description: "INTERNAL_ERROR",
             content: {
               "application/json": {
                 schema: { $ref: "#/components/schemas/Error" },
@@ -373,7 +404,7 @@ export const openApiDocument = {
             },
           },
           "400": {
-            description: "Invalid request or status",
+            description: "VALIDATION_ERROR or INVALID_JSON",
             content: {
               "application/json": {
                 schema: { $ref: "#/components/schemas/Error" },
@@ -381,7 +412,7 @@ export const openApiDocument = {
             },
           },
           "401": {
-            description: "Authentication required",
+            description: "UNAUTHORIZED",
             content: {
               "application/json": {
                 schema: { $ref: "#/components/schemas/Error" },
@@ -389,7 +420,7 @@ export const openApiDocument = {
             },
           },
           "403": {
-            description: "The user is not permitted to make this transition",
+            description: "FORBIDDEN",
             content: {
               "application/json": {
                 schema: { $ref: "#/components/schemas/Error" },
@@ -397,7 +428,7 @@ export const openApiDocument = {
             },
           },
           "404": {
-            description: "Order not found",
+            description: "ORDER_NOT_FOUND",
             content: {
               "application/json": {
                 schema: { $ref: "#/components/schemas/Error" },
@@ -406,6 +437,14 @@ export const openApiDocument = {
           },
           "409": {
             description: "PAYMENT_REQUIRED or INVALID_STATE_TRANSITION",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/Error" },
+              },
+            },
+          },
+          "500": {
+            description: "INTERNAL_ERROR",
             content: {
               "application/json": {
                 schema: { $ref: "#/components/schemas/Error" },
@@ -553,7 +592,7 @@ export const openApiDocument = {
             },
           },
           "400": {
-            description: "Invalid webhook payload",
+            description: "VALIDATION_ERROR or INVALID_JSON",
             content: {
               "application/json": {
                 schema: { $ref: "#/components/schemas/Error" },
@@ -569,7 +608,7 @@ export const openApiDocument = {
             },
           },
           "404": {
-            description: "Order not found",
+            description: "ORDER_NOT_FOUND",
             content: {
               "application/json": {
                 schema: { $ref: "#/components/schemas/Error" },
@@ -578,6 +617,14 @@ export const openApiDocument = {
           },
           "409": {
             description: "PAYMENT_AMOUNT_MISMATCH",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/Error" },
+              },
+            },
+          },
+          "500": {
+            description: "INTERNAL_ERROR",
             content: {
               "application/json": {
                 schema: { $ref: "#/components/schemas/Error" },
