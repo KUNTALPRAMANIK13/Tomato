@@ -39,6 +39,94 @@ export const openApiDocument = {
           capacity: { type: "integer" },
         },
       },
+      Order: {
+        type: "object",
+        required: [
+          "id",
+          "customer_id",
+          "restaurant_id",
+          "rider_id",
+          "status",
+          "total",
+          "payment_status",
+          "created_at",
+          "updated_at",
+        ],
+        properties: {
+          id: { type: "string", format: "uuid" },
+          customer_id: { type: "string", format: "uuid" },
+          restaurant_id: { type: "string", format: "uuid" },
+          rider_id: { type: "string", format: "uuid", nullable: true },
+          status: {
+            type: "string",
+            enum: [
+              "PLACED",
+              "ACCEPTED",
+              "READY",
+              "PICKED_UP",
+              "DELIVERED",
+              "CANCELLED",
+            ],
+          },
+          total: { type: "number", minimum: 0 },
+          payment_status: {
+            type: "string",
+            enum: ["PENDING", "SUCCEEDED", "FAILED"],
+          },
+          created_at: { type: "string", format: "date-time" },
+          updated_at: { type: "string", format: "date-time" },
+        },
+      },
+      CreateOrderRequest: {
+        type: "object",
+        additionalProperties: false,
+        required: ["restaurant_id", "total"],
+        properties: {
+          restaurant_id: { type: "string", format: "uuid" },
+          total: {
+            type: "number",
+            minimum: 0,
+            maximum: 9999999999.99,
+            multipleOf: 0.01,
+          },
+        },
+      },
+      UpdateOrderStatusRequest: {
+        type: "object",
+        additionalProperties: false,
+        required: ["status"],
+        properties: {
+          status: {
+            type: "string",
+            enum: [
+              "PLACED",
+              "ACCEPTED",
+              "READY",
+              "PICKED_UP",
+              "DELIVERED",
+              "CANCELLED",
+            ],
+          },
+        },
+      },
+      PaymentWebhookRequest: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id", "type", "data"],
+        properties: {
+          id: { type: "string", minLength: 1 },
+          type: { type: "string", enum: ["payment.succeeded"] },
+          data: {
+            type: "object",
+            additionalProperties: false,
+            required: ["order_id", "amount"],
+            properties: {
+              order_id: { type: "string", format: "uuid" },
+              amount: { type: "number", minimum: 0, multipleOf: 0.01 },
+            },
+          },
+        },
+      },
     },
   },
   paths: {
@@ -137,21 +225,80 @@ export const openApiDocument = {
     },
     "/api/orders": {
       post: {
-        summary: "Create an order (Day 2)",
+        summary: "Create an order with idempotent replay protection",
+        security: [{ bearerAuth: [] }],
         parameters: [
           {
             in: "header",
             name: "Idempotency-Key",
             required: true,
-            schema: { type: "string" },
+            schema: { type: "string", minLength: 1, maxLength: 255 },
           },
         ],
-        responses: { "201": { description: "Order created" } },
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: { $ref: "#/components/schemas/CreateOrderRequest" },
+            },
+          },
+        },
+        responses: {
+          "201": {
+            description: "Order created or cached response replayed",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/Order" },
+              },
+            },
+          },
+          "400": {
+            description: "Invalid request or missing Idempotency-Key",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/Error" },
+              },
+            },
+          },
+          "401": {
+            description: "Authentication required",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/Error" },
+              },
+            },
+          },
+          "403": {
+            description: "Customer role required",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/Error" },
+              },
+            },
+          },
+          "404": {
+            description: "Restaurant not found",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/Error" },
+              },
+            },
+          },
+          "409": {
+            description: "IDEMPOTENCY_KEY_REUSED",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/Error" },
+              },
+            },
+          },
+        },
       },
     },
-    "/api/orders/{id}/status": {
-      post: {
-        summary: "Change order status (Day 2)",
+    "/api/orders/{id}": {
+      get: {
+        summary: "Get an order the authenticated user is allowed to access",
+        security: [{ bearerAuth: [] }],
         parameters: [
           {
             in: "path",
@@ -160,7 +307,112 @@ export const openApiDocument = {
             schema: { type: "string", format: "uuid" },
           },
         ],
-        responses: { "200": { description: "Status changed" } },
+        responses: {
+          "200": {
+            description: "Order details",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/Order" },
+              },
+            },
+          },
+          "401": {
+            description: "Authentication required",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/Error" },
+              },
+            },
+          },
+          "403": {
+            description: "The user does not own or have access to the order",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/Error" },
+              },
+            },
+          },
+          "404": {
+            description: "Order not found",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/Error" },
+              },
+            },
+          },
+        },
+      },
+    },
+    "/api/orders/{id}/status": {
+      post: {
+        summary: "Transition an order through its permitted state machine",
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          {
+            in: "path",
+            name: "id",
+            required: true,
+            schema: { type: "string", format: "uuid" },
+          },
+        ],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: { $ref: "#/components/schemas/UpdateOrderStatusRequest" },
+            },
+          },
+        },
+        responses: {
+          "200": {
+            description: "Order status updated",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/Order" },
+              },
+            },
+          },
+          "400": {
+            description: "Invalid request or status",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/Error" },
+              },
+            },
+          },
+          "401": {
+            description: "Authentication required",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/Error" },
+              },
+            },
+          },
+          "403": {
+            description: "The user is not permitted to make this transition",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/Error" },
+              },
+            },
+          },
+          "404": {
+            description: "Order not found",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/Error" },
+              },
+            },
+          },
+          "409": {
+            description: "PAYMENT_REQUIRED or INVALID_STATE_TRANSITION",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/Error" },
+              },
+            },
+          },
+        },
       },
     },
     "/api/riders/{id}/location": {
@@ -233,20 +485,6 @@ export const openApiDocument = {
         responses: { "200": { description: "Offer expiry processed" } },
       },
     },
-    "/api/orders/{id}": {
-      get: {
-        summary: "Get an order; includes id, status, and total (Day 2)",
-        parameters: [
-          {
-            in: "path",
-            name: "id",
-            required: true,
-            schema: { type: "string", format: "uuid" },
-          },
-        ],
-        responses: { "200": { description: "Order details" } },
-      },
-    },
     "/api/orders/{id}/track": {
       get: {
         summary: "Poll-backed SSE tracking stream (Day 4)",
@@ -268,7 +506,7 @@ export const openApiDocument = {
     "/api/payments/webhook": {
       post: {
         summary:
-          "Verify payment webhook signature using raw body bytes (Day 2)",
+          "Verify payment webhook signature using raw body bytes; signatures expire after 300 seconds",
         parameters: [
           {
             in: "header",
@@ -277,7 +515,76 @@ export const openApiDocument = {
             schema: { type: "string" },
           },
         ],
-        responses: { "200": { description: "Webhook processed idempotently" } },
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: { $ref: "#/components/schemas/PaymentWebhookRequest" },
+            },
+          },
+        },
+        responses: {
+          "200": {
+            description: "Webhook processed or duplicate event acknowledged",
+            content: {
+              "application/json": {
+                schema: {
+                  oneOf: [
+                    {
+                      type: "object",
+                      required: ["received", "order_id", "payment_status"],
+                      properties: {
+                        received: { type: "boolean", enum: [true] },
+                        order_id: { type: "string", format: "uuid" },
+                        payment_status: { type: "string", enum: ["SUCCEEDED"] },
+                      },
+                    },
+                    {
+                      type: "object",
+                      required: ["received", "duplicate"],
+                      properties: {
+                        received: { type: "boolean", enum: [true] },
+                        duplicate: { type: "boolean", enum: [true] },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+          "400": {
+            description: "Invalid webhook payload",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/Error" },
+              },
+            },
+          },
+          "401": {
+            description: "INVALID_WEBHOOK_SIGNATURE",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/Error" },
+              },
+            },
+          },
+          "404": {
+            description: "Order not found",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/Error" },
+              },
+            },
+          },
+          "409": {
+            description: "PAYMENT_AMOUNT_MISMATCH",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/Error" },
+              },
+            },
+          },
+        },
       },
     },
     "/api/support/ask": {

@@ -6,6 +6,8 @@ import { errorHandler, notFoundHandler } from "./middleware/error-handler.js";
 import { authRouter } from "./modules/auth/routes.js";
 import { evalRouter } from "./modules/eval/routes.js";
 import { docsRouter } from "./modules/docs/routes.js";
+import { ordersRouter } from "./modules/orders/routes.js";
+import { paymentsRouter } from "./modules/payments/routes.js";
 import { AppError } from "./utils/app-error.js";
 
 export const app = express();
@@ -48,6 +50,8 @@ app.get("/health", async (_req, res, next) => {
 app.use(docsRouter);
 app.use("/api/auth", authRouter);
 app.use("/api/eval", evalRouter);
+app.use("/api/orders", ordersRouter);
+app.use("/api/payments", paymentsRouter);
 
 app.use(notFoundHandler);
 app.use(errorHandler);
