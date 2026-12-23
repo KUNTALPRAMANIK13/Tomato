@@ -222,6 +222,62 @@ curl --include \
   --data '{"status":"ACCEPTED"}'
 ```
 
+## Day 3 API Verification
+
+Set these in the server environment:
+
+```text
+QSTASH_TOKEN=<QSTASH_TOKEN>
+QSTASH_CURRENT_SIGNING_KEY=<CURRENT_SIGNING_KEY>
+QSTASH_NEXT_SIGNING_KEY=<NEXT_SIGNING_KEY>
+APP_BASE_URL=<PUBLIC_APP_BASE_URL>
+DISPATCH_RADIUS_KM=5
+ALLOW_LOCAL_DISPATCH_FALLBACK=true # local development only
+```
+
+Set rider credentials and IDs:
+
+```bash
+export RIDER_TOKEN="<RIDER_JWT>"
+export RIDER_ID="<RIDER_USER_UUID>"
+export LAT="22.5"
+export LNG="88.3"
+```
+
+Update location:
+
+```bash
+curl --include \
+  -X POST "$BASE_URL/api/riders/$RIDER_ID/location" \
+  -H "Authorization: Bearer $RIDER_TOKEN" \
+  -H "Content-Type: application/json" \
+  --data "{\"lat\":$LAT,\"lng\":$LNG}"
+```
+
+List active offers:
+
+```bash
+curl --include \
+  "$BASE_URL/api/riders/$RIDER_ID/offers" \
+  -H "Authorization: Bearer $RIDER_TOKEN"
+```
+
+Accept an offer, then repeat it to verify the conflict:
+
+```bash
+export OFFER_ID="<OFFER_UUID>"
+
+curl --include \
+  -X POST "$BASE_URL/api/riders/$RIDER_ID/offers/$OFFER_ID/accept" \
+  -H "Authorization: Bearer $RIDER_TOKEN"
+
+curl --include \
+  -X POST "$BASE_URL/api/riders/$RIDER_ID/offers/$OFFER_ID/accept" \
+  -H "Authorization: Bearer $RIDER_TOKEN"
+```
+
+The repeated acceptance should return HTTP `409` with `OFFER_NOT_PENDING`.
+
 ### Sign and Replay a Payment Webhook
 
 Node.js 18 or newer is required for the built-in `fetch`. This one-liner uses a fresh event ID per run, signs the exact serialized body bytes, posts it twice to check duplicate handling, then posts an invalid signature (expected HTTP `401`, `INVALID_WEBHOOK_SIGNATURE`).

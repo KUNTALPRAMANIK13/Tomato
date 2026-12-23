@@ -8,6 +8,7 @@ import { asyncHandler } from "../../utils/async-handler.js";
 import { AppError } from "../../utils/app-error.js";
 import { authenticate } from "../auth/middleware.js";
 import type { Role } from "../auth/types.js";
+import { onOrderReady } from "../dispatch/routes.js";
 
 const orderStatuses = [
   "PLACED",
@@ -63,12 +64,6 @@ interface IdempotencyRow {
   response_body: OrderResponse | null;
 }
 
-interface ReadyOrder {
-  id: string;
-  restaurant_id: string;
-  status: "READY";
-}
-
 async function withTransaction<T>(
   work: (client: PoolClient) => Promise<T>,
 ): Promise<T> {
@@ -88,10 +83,6 @@ async function withTransaction<T>(
 
 function toOrderResponse(row: OrderRow): OrderResponse {
   return { ...row, total: Number(row.total) };
-}
-
-function onOrderReady(order: ReadyOrder): void {
-  console.info("Order ready hook", order.id, order.restaurant_id);
 }
 
 export const ordersRouter = Router();
@@ -341,12 +332,14 @@ ordersRouter.post(
     });
 
     if (result.ready) {
-      const readyOrder: ReadyOrder = {
+      const readyOrder = {
         id: result.order.id,
         restaurant_id: result.order.restaurant_id,
-        status: "READY",
+        status: "READY" as const,
       };
-      queueMicrotask(() => onOrderReady(readyOrder));
+      queueMicrotask(() => {
+        void onOrderReady(readyOrder);
+      });
     }
     res.json(result.order);
   }),

@@ -8,6 +8,8 @@ import { evalRouter } from "./modules/eval/routes.js";
 import { docsRouter } from "./modules/docs/routes.js";
 import { ordersRouter } from "./modules/orders/routes.js";
 import { paymentsRouter } from "./modules/payments/routes.js";
+import { ridersRouter } from "./modules/riders/routes.js";
+import { internalRouter } from "./modules/internal/routes.js";
 import { AppError } from "./utils/app-error.js";
 
 export const app = express();
@@ -16,7 +18,11 @@ app.use(
   express.json({
     verify: (req, _res, buffer) => {
       const request = req as Request;
-      if (request.originalUrl.split("?")[0] === "/api/payments/webhook") {
+      const path = request.originalUrl.split("?")[0];
+      if (
+        path === "/api/payments/webhook" ||
+        path.startsWith("/api/internal/")
+      ) {
         request.rawBody = Buffer.from(buffer);
       }
     },
@@ -52,6 +58,8 @@ app.use("/api/auth", authRouter);
 app.use("/api/eval", evalRouter);
 app.use("/api/orders", ordersRouter);
 app.use("/api/payments", paymentsRouter);
+app.use("/api/riders", ridersRouter);
+app.use("/api/internal", internalRouter);
 
 app.use(notFoundHandler);
 app.use(errorHandler);

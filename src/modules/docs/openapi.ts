@@ -457,6 +457,7 @@ export const openApiDocument = {
     "/api/riders/{id}/location": {
       post: {
         summary: "Update rider location (Day 3)",
+        security: [{ bearerAuth: [] }],
         parameters: [
           {
             in: "path",
@@ -465,12 +466,56 @@ export const openApiDocument = {
             schema: { type: "string", format: "uuid" },
           },
         ],
-        responses: { "204": { description: "Location recorded" } },
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                additionalProperties: false,
+                required: ["lat", "lng"],
+                properties: {
+                  lat: { type: "number", minimum: -90, maximum: 90 },
+                  lng: { type: "number", minimum: -180, maximum: 180 },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          "200": {
+            description: "Location recorded",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: [
+                    "rider_id",
+                    "lat",
+                    "lng",
+                    "online",
+                    "expires_in_seconds",
+                  ],
+                  properties: {
+                    rider_id: { type: "string", format: "uuid" },
+                    lat: { type: "number" },
+                    lng: { type: "number" },
+                    online: { type: "boolean", enum: [true] },
+                    expires_in_seconds: { type: "integer", enum: [60] },
+                  },
+                },
+              },
+            },
+          },
+          "403": { description: "Forbidden" },
+          "404": { description: "Rider not found" },
+        },
       },
     },
     "/api/riders/{id}/offers": {
       get: {
         summary: "List pending rider offers (Day 3)",
+        security: [{ bearerAuth: [] }],
         parameters: [
           {
             in: "path",
@@ -480,13 +525,37 @@ export const openApiDocument = {
           },
         ],
         responses: {
-          "200": { description: "Offers with offer_id and order_id fields" },
+          "200": {
+            description: "Active pending offers",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["offers"],
+                  properties: {
+                    offers: {
+                      type: "array",
+                      items: {
+                        type: "object",
+                        required: ["offer_id", "order_id"],
+                        properties: {
+                          offer_id: { type: "string", format: "uuid" },
+                          order_id: { type: "string", format: "uuid" },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
         },
       },
     },
     "/api/riders/{id}/offers/{offerId}/accept": {
       post: {
         summary: "Accept a dispatch offer (Day 3)",
+        security: [{ bearerAuth: [] }],
         parameters: [
           {
             in: "path",
@@ -501,13 +570,62 @@ export const openApiDocument = {
             schema: { type: "string", format: "uuid" },
           },
         ],
-        responses: { "200": { description: "Offer accepted" } },
+        responses: {
+          "200": {
+            description: "Offer accepted",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: [
+                    "order_id",
+                    "rider_id",
+                    "offer_id",
+                    "status",
+                    "active_orders_count",
+                    "capacity",
+                  ],
+                  properties: {
+                    order_id: { type: "string", format: "uuid" },
+                    rider_id: { type: "string", format: "uuid" },
+                    offer_id: { type: "string", format: "uuid" },
+                    status: { type: "string", enum: ["ACCEPTED"] },
+                    active_orders_count: { type: "integer", minimum: 0 },
+                    capacity: { type: "integer", minimum: 1 },
+                  },
+                },
+              },
+            },
+          },
+          "409": {
+            description:
+              "OFFER_EXPIRED, OFFER_NOT_PENDING, ORDER_ALREADY_ASSIGNED, INVALID_ORDER_STATUS, or RIDER_AT_CAPACITY",
+          },
+        },
       },
     },
     "/api/internal/dispatch": {
       post: {
         summary: "QStash dispatch callback (Day 3)",
-        responses: { "200": { description: "Dispatch job accepted" } },
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                additionalProperties: false,
+                required: ["order_id"],
+                properties: { order_id: { type: "string", format: "uuid" } },
+              },
+            },
+          },
+        },
+        responses: {
+          "200": {
+            description: "Dispatch processed, no-op, or no rider available",
+          },
+          "401": { description: "Invalid QStash signature" },
+        },
       },
     },
     "/api/internal/offers/{offerId}/expire": {
@@ -521,7 +639,28 @@ export const openApiDocument = {
             schema: { type: "string", format: "uuid" },
           },
         ],
-        responses: { "200": { description: "Offer expiry processed" } },
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                additionalProperties: false,
+                required: ["offer_id", "order_id"],
+                properties: {
+                  offer_id: { type: "string", format: "uuid" },
+                  order_id: { type: "string", format: "uuid" },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          "200": {
+            description: "Offer expiry processed or expired offer redispatched",
+          },
+          "401": { description: "Invalid QStash signature" },
+        },
       },
     },
     "/api/orders/{id}/track": {
