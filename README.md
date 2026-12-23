@@ -307,3 +307,24 @@ curl --include \
   -H "Content-Type: application/json" \
   --data '{"status":"ACCEPTED"}'
 ```
+
+## Day 4 Live Tracking and Support
+
+The tracking stream requires an order-owning customer, restaurant, assigned rider, or admin JWT. It polls every `TRACKING_POLL_INTERVAL_MS` (2000–3000 ms, default 2500), closes after about 25 seconds with a `reconnect` event, and emits terminal `order_update` and `done` events. Use `curl -N` to observe the stream:
+
+```bash
+curl -N "$BASE_URL/api/orders/$ORDER_ID/track" \
+  -H "Authorization: Bearer $CUSTOMER_TOKEN"
+```
+
+Ask order support as the owning customer or an admin:
+
+```bash
+curl --fail-with-body \
+  -X POST "$BASE_URL/api/support/ask" \
+  -H "Authorization: Bearer $CUSTOMER_TOKEN" \
+  -H "Content-Type: application/json" \
+  --data "{\"order_id\":\"$ORDER_ID\",\"question\":\"Where is my order?\"}"
+```
+
+Set `GEMINI_API_KEY` to enable Gemini native function calling; `GEMINI_MODEL` defaults to `gemini-2.5-flash`. With no key, or if Gemini fails or is rate-limited, the endpoint responds using the same real DB/Redis tools in `tool_fallback` mode. Customer delivery coordinates are not stored yet, so the `PICKED_UP` ETA uses restaurant coordinates as a documented drop-off proxy.

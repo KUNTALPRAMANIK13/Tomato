@@ -9,6 +9,8 @@ import { docsRouter } from "./modules/docs/routes.js";
 import { ordersRouter } from "./modules/orders/routes.js";
 import { paymentsRouter } from "./modules/payments/routes.js";
 import { ridersRouter } from "./modules/riders/routes.js";
+import { trackingRouter } from "./modules/tracking/routes.js";
+import { supportRouter } from "./modules/support/routes.js";
 import { internalRouter } from "./modules/internal/routes.js";
 import { AppError } from "./utils/app-error.js";
 
@@ -57,8 +59,10 @@ app.use(docsRouter);
 app.use("/api/auth", authRouter);
 app.use("/api/eval", evalRouter);
 app.use("/api/orders", ordersRouter);
+app.use("/api/orders", trackingRouter);
 app.use("/api/payments", paymentsRouter);
 app.use("/api/riders", ridersRouter);
+app.use("/api/support", supportRouter);
 app.use("/api/internal", internalRouter);
 
 app.use(notFoundHandler);

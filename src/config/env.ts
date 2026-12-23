@@ -1,6 +1,15 @@
 import "dotenv/config";
 import { z } from "zod";
 
+const optionalApiKey = z.preprocess(
+  (value) => (value === "" ? undefined : value),
+  z.string().min(1).optional(),
+);
+const optionalGeminiModel = z.preprocess(
+  (value) => (value === "" ? undefined : value),
+  z.string().trim().min(1).default("gemini-2.5-flash"),
+);
+
 const envSchema = z.object({
   DATABASE_URL: z.string().min(1),
   UPSTASH_REDIS_REST_URL: z.string().url(),
@@ -13,6 +22,9 @@ const envSchema = z.object({
   ALLOW_LOCAL_DISPATCH_FALLBACK: z.enum(["true", "false"]).default("false"),
   JWT_SECRET: z.string().min(32),
   PAYMENT_WEBHOOK_SECRET: z.string().min(1),
+  GEMINI_API_KEY: optionalApiKey,
+  GEMINI_MODEL: optionalGeminiModel,
+  TRACKING_POLL_INTERVAL_MS: z.coerce.number().int().min(2000).max(3000).default(2500),
   ENABLE_EVAL_HOOKS: z.enum(["true", "false"]).default("false"),
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
 });

@@ -666,6 +666,9 @@ export const openApiDocument = {
     "/api/orders/{id}/track": {
       get: {
         summary: "Poll-backed SSE tracking stream (Day 4)",
+        security: [{ bearerAuth: [] }],
+        description:
+          "Polls Postgres and Upstash every 2–3 seconds. PICKED_UP ETA uses restaurant coordinates as a drop-off proxy because customer coordinates are not stored.",
         parameters: [
           {
             in: "path",
@@ -676,8 +679,87 @@ export const openApiDocument = {
         ],
         responses: {
           "200": {
-            description: "text/event-stream with rider position and ETA",
+            description:
+              "text/event-stream with tracking, terminal order_update/done, or reconnect events",
+            content: {
+              "text/event-stream": {
+                schema: { type: "string" },
+              },
+            },
           },
+          "401": { description: "UNAUTHORIZED" },
+          "403": { description: "FORBIDDEN" },
+          "404": { description: "ORDER_NOT_FOUND" },
+        },
+      },
+    },
+    "/api/support/ask": {
+      post: {
+        summary: "Answer an order question using grounded status and ETA tools (Day 4)",
+        security: [{ bearerAuth: [] }],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                additionalProperties: false,
+                required: ["order_id", "question"],
+                properties: {
+                  order_id: { type: "string", format: "uuid" },
+                  question: { type: "string", minLength: 1, maxLength: 2000 },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          "200": {
+            description: "Grounded support answer and delay classification",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: [
+                    "order_id",
+                    "answer",
+                    "delay_reason",
+                    "order_status",
+                    "tools_called",
+                    "mode",
+                  ],
+                  properties: {
+                    order_id: { type: "string", format: "uuid" },
+                    answer: { type: "string" },
+                    delay_reason: {
+                      type: "string",
+                      enum: [
+                        "NONE",
+                        "PAYMENT_PENDING",
+                        "RESTAURANT_ACCEPT_DELAY",
+                        "RESTAURANT_PREP_DELAY",
+                        "NO_RIDER_AVAILABLE",
+                        "RIDER_OFFLINE",
+                        "RIDER_PICKUP_DELAY",
+                        "DELIVERY_IN_PROGRESS_DELAY",
+                        "ORDER_CANCELLED",
+                      ],
+                    },
+                    order_status: { type: "string" },
+                    tools_called: {
+                      type: "array",
+                      items: { type: "string" },
+                    },
+                    mode: { type: "string", enum: ["llm", "tool_fallback"] },
+                  },
+                },
+              },
+            },
+          },
+          "400": { description: "VALIDATION_ERROR" },
+          "401": { description: "UNAUTHORIZED" },
+          "403": { description: "FORBIDDEN" },
+          "404": { description: "ORDER_NOT_FOUND" },
         },
       },
     },
@@ -770,14 +852,6 @@ export const openApiDocument = {
               },
             },
           },
-        },
-      },
-    },
-    "/api/support/ask": {
-      post: {
-        summary: "Ask grounded order support (Day 4)",
-        responses: {
-          "200": { description: "Support answer and delay reason" },
         },
       },
     },
