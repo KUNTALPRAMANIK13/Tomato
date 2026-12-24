@@ -27,10 +27,12 @@ interface SimulationStats {
   paymentsSucceeded: number;
   offersAccepted: number;
   conflicts: number;
+  conflictCodes: Record<string, number>;
   doubleAssignments: number | null;
   ridersWithMultipleAcceptedOffers: number | null;
   readyOrdersWithoutOffers: number | null;
-  pendingDispatchOffers: number | null;
+  livePendingDispatchOffers: number | null;
+  stalePendingDispatchOffers: number | null;
   expiredDispatchOffers: number | null;
   orderCreateRetries: number;
   latencies: number[];
@@ -285,6 +287,18 @@ function recordResult(
   stats.latencies.push(result.latencyMs);
   if (result.status === 409) {
     stats.conflicts += 1;
+    if (
+      result.body !== null &&
+      typeof result.body === "object" &&
+      "error" in result.body &&
+      result.body.error !== null &&
+      typeof result.body.error === "object" &&
+      "code" in result.body.error &&
+      typeof result.body.error.code === "string"
+    ) {
+      const code = result.body.error.code;
+      stats.conflictCodes[code] = (stats.conflictCodes[code] ?? 0) + 1;
+    }
     return;
   }
   if (!acceptedStatuses.includes(result.status)) {
@@ -321,6 +335,14 @@ function printSummary(
     { metric: "Payments succeeded", value: stats.paymentsSucceeded },
     { metric: "Offers accepted", value: stats.offersAccepted },
     { metric: "409 conflicts safely caught", value: stats.conflicts },
+    {
+      metric: "409 conflict codes",
+      value:
+        Object.entries(stats.conflictCodes)
+          .sort(([left], [right]) => left.localeCompare(right))
+          .map(([code, count]) => `${code}: ${count}`)
+          .join(", ") || "none",
+    },
     { metric: "Order create retries", value: stats.orderCreateRetries },
     { metric: "Double assignments", value: doubleAssignmentValue },
     {
@@ -332,8 +354,12 @@ function printSummary(
       value: stats.readyOrdersWithoutOffers ?? "NOT VERIFIED",
     },
     {
-      metric: "Pending dispatch offers",
-      value: stats.pendingDispatchOffers ?? "NOT VERIFIED",
+      metric: "Live pending dispatch offers",
+      value: stats.livePendingDispatchOffers ?? "NOT VERIFIED",
+    },
+    {
+      metric: "Stale pending dispatch offers",
+      value: stats.stalePendingDispatchOffers ?? "NOT VERIFIED",
     },
     {
       metric: "Expired dispatch offers",
@@ -437,7 +463,8 @@ async function auditAcceptedOffers(
   doubleAssignments: number;
   riderReuse: number;
   readyOrdersWithoutOffers: number;
-  pendingOffers: number;
+  livePendingOffers: number;
+  stalePendingOffers: number;
   expiredOffers: number;
 }> {
   const [orders, riders, dispatch] = await Promise.all([
@@ -459,11 +486,17 @@ async function auditAcceptedOffers(
     ),
     database.query<{
       offered_orders: number;
-      pending_offers: number;
+      live_pending_offers: number;
+      stale_pending_offers: number;
       expired_offers: number;
     }>(
       `SELECT COUNT(DISTINCT order_id)::int AS offered_orders,
-              COUNT(*) FILTER (WHERE status = 'PENDING')::int AS pending_offers,
+              COUNT(*) FILTER (
+                WHERE status = 'PENDING' AND expires_at > NOW()
+              )::int AS live_pending_offers,
+              COUNT(*) FILTER (
+                WHERE status = 'PENDING' AND expires_at <= NOW()
+              )::int AS stale_pending_offers,
               COUNT(*) FILTER (WHERE status = 'EXPIRED')::int AS expired_offers
        FROM dispatch_offers
        WHERE order_id = ANY($1::uuid[])`,
@@ -476,7 +509,8 @@ async function auditAcceptedOffers(
     riderReuse: riders.rows.length,
     readyOrdersWithoutOffers:
       orderIds.length - Number(dispatchCounts?.offered_orders ?? 0),
-    pendingOffers: Number(dispatchCounts?.pending_offers ?? 0),
+    livePendingOffers: Number(dispatchCounts?.live_pending_offers ?? 0),
+    stalePendingOffers: Number(dispatchCounts?.stale_pending_offers ?? 0),
     expiredOffers: Number(dispatchCounts?.expired_offers ?? 0),
   };
 }
@@ -583,10 +617,12 @@ async function runSimulation(config: SimulationConfig): Promise<void> {
     paymentsSucceeded: 0,
     offersAccepted: 0,
     conflicts: 0,
+    conflictCodes: {},
     doubleAssignments: null,
     ridersWithMultipleAcceptedOffers: null,
     readyOrdersWithoutOffers: null,
-    pendingDispatchOffers: null,
+    livePendingDispatchOffers: null,
+    stalePendingDispatchOffers: null,
     expiredDispatchOffers: null,
     orderCreateRetries: 0,
     latencies: [],
@@ -809,7 +845,8 @@ async function runSimulation(config: SimulationConfig): Promise<void> {
     stats.doubleAssignments = audit.doubleAssignments;
     stats.ridersWithMultipleAcceptedOffers = audit.riderReuse;
     stats.readyOrdersWithoutOffers = audit.readyOrdersWithoutOffers;
-    stats.pendingDispatchOffers = audit.pendingOffers;
+    stats.livePendingDispatchOffers = audit.livePendingOffers;
+    stats.stalePendingDispatchOffers = audit.stalePendingOffers;
     stats.expiredDispatchOffers = audit.expiredOffers;
     if (audit.doubleAssignments > 0) {
       stats.errors.push(

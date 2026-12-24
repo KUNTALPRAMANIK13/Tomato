@@ -78,89 +78,142 @@ internalRouter.post(
       );
     }
 
-    const dispatch = await withTransaction(async (client) => {
-      const order = await client.query<{
-        id: string;
-        restaurant_id: string;
-        rider_id: string | null;
-        status: string;
-      }>(
-        `SELECT id, restaurant_id, rider_id, status
-         FROM orders WHERE id = $1 FOR UPDATE`,
-        [body.data.order_id],
-      );
-      if (order.rowCount === 0) {
-        throw new AppError(404, "ORDER_NOT_FOUND", "Order not found");
+    const initialOrder = await pool.query<{
+      restaurant_id: string;
+      rider_id: string | null;
+      status: string;
+    }>(
+      "SELECT restaurant_id, rider_id, status FROM orders WHERE id = $1",
+      [body.data.order_id],
+    );
+    if (initialOrder.rowCount === 0) {
+      throw new AppError(404, "ORDER_NOT_FOUND", "Order not found");
+    }
+    if (
+      initialOrder.rows[0].status !== "READY" ||
+      initialOrder.rows[0].rider_id !== null
+    ) {
+      res.json({ status: "ok" });
+      return;
+    }
+
+    const restaurant = await pool.query<{ lat: number; lng: number }>(
+      "SELECT lat, lng FROM restaurants WHERE user_id = $1",
+      [initialOrder.rows[0].restaurant_id],
+    );
+    if (restaurant.rowCount === 0) {
+      throw new AppError(404, "RESTAURANT_NOT_FOUND", "Restaurant not found");
+    }
+
+    const restaurantRow = restaurant.rows[0];
+    const nearby = await redis.geosearch(
+      "riders:online",
+      {
+        type: "FROMLONLAT",
+        coordinate: { lon: restaurantRow.lng, lat: restaurantRow.lat },
+      },
+      {
+        type: "BYRADIUS",
+        radius: env.DISPATCH_RADIUS_KM,
+        radiusType: "KM",
+      },
+      "ASC",
+      { withDist: true },
+    );
+
+    let dispatch:
+      | { offerId: string; orderId: string; riderId: string }
+      | undefined;
+    let orderHandled = false;
+    for (const candidate of nearby) {
+      const riderId = String(candidate.member);
+      const alive = await redis.exists(`rider:alive:${riderId}`);
+      if (alive === 0) {
+        await redis.zrem("riders:online", riderId);
+        continue;
       }
 
-      const orderRow = order.rows[0];
-      if (orderRow.status !== "READY" || orderRow.rider_id !== null) {
-        return null;
-      }
-
-      const existingOffer = await client.query<{ id: string }>(
-        `SELECT id FROM dispatch_offers
-         WHERE order_id = $1 AND status = 'PENDING' AND expires_at > NOW()
-         LIMIT 1`,
-        [body.data.order_id],
-      );
-      if (existingOffer.rowCount !== 0) {
-        return null;
-      }
-
-      const restaurant = await client.query<{ lat: number; lng: number }>(
-        "SELECT lat, lng FROM restaurants WHERE user_id = $1",
-        [orderRow.restaurant_id],
-      );
-      if (restaurant.rowCount === 0) {
-        throw new AppError(404, "RESTAURANT_NOT_FOUND", "Restaurant not found");
-      }
-
-      const restaurantRow = restaurant.rows[0];
-      const nearby = await redis.geosearch(
-        "riders:online",
-        {
-          type: "FROMLONLAT",
-          coordinate: { lon: restaurantRow.lng, lat: restaurantRow.lat },
-        },
-        {
-          type: "BYRADIUS",
-          radius: env.DISPATCH_RADIUS_KM,
-          radiusType: "KM",
-        },
-        "ASC",
-        { withDist: true },
-      );
-
-      for (const candidate of nearby) {
-        const riderId = String(candidate.member);
-        const alive = await redis.exists(`rider:alive:${riderId}`);
-        if (alive === 0) {
-          await redis.zrem("riders:online", riderId);
-          continue;
-        }
-
-        const received = await client.query<{ id: string }>(
-          "SELECT id FROM dispatch_offers WHERE order_id = $1 AND rider_id = $2 LIMIT 1",
-          [body.data.order_id, riderId],
-        );
-        if (received.rowCount !== 0) {
-          continue;
-        }
-
+      const attempt = await withTransaction(async (client) => {
         const rider = await client.query<{
           active_orders_count: number;
           capacity: number;
         }>(
           `SELECT active_orders_count, capacity
-           FROM riders WHERE user_id = $1`,
+           FROM riders WHERE user_id = $1 FOR UPDATE`,
           [riderId],
         );
+        if (rider.rowCount === 0) {
+          return "unavailable" as const;
+        }
+
+        const capacityState = await client.query<{
+          pending_count: number;
+          order_has_pending_offer: boolean;
+        }>(
+          `SELECT
+             (SELECT COUNT(*)::int
+              FROM dispatch_offers
+              WHERE rider_id = $1 AND status = 'PENDING' AND expires_at > NOW()
+             ) AS pending_count,
+             EXISTS (
+               SELECT 1 FROM dispatch_offers
+               WHERE order_id = $2
+                 AND status = 'PENDING'
+                 AND expires_at > NOW()
+             ) AS order_has_pending_offer`,
+          [riderId, body.data.order_id],
+        );
+        if (capacityState.rows[0].order_has_pending_offer) {
+          return "handled" as const;
+        }
+
         if (
-          rider.rowCount === 0 ||
-          rider.rows[0].active_orders_count >= rider.rows[0].capacity
+          rider.rows[0].active_orders_count +
+            capacityState.rows[0].pending_count >=
+          rider.rows[0].capacity
         ) {
-          continue;
+          return "unavailable" as const;
+        }
+
+        const order = await client.query<{
+          rider_id: string | null;
+          status: string;
+        }>(
+          "SELECT rider_id, status FROM orders WHERE id = $1 FOR UPDATE",
+          [body.data.order_id],
+        );
+        if (order.rowCount === 0) {
+          throw new AppError(404, "ORDER_NOT_FOUND", "Order not found");
+        }
+        if (
+          order.rows[0].status !== "READY" ||
+          order.rows[0].rider_id !== null
+        ) {
+          return "handled" as const;
+        }
+
+        const offerState = await client.query<{
+          order_has_pending_offer: boolean;
+          rider_received_order: boolean;
+        }>(
+          `SELECT
+             EXISTS (
+               SELECT 1 FROM dispatch_offers
+               WHERE order_id = $1
+                 AND status = 'PENDING'
+                 AND expires_at > NOW()
+             ) AS order_has_pending_offer,
+             EXISTS (
+               SELECT 1 FROM dispatch_offers
+               WHERE order_id = $1 AND rider_id = $2
+             ) AS rider_received_order`,
+          [body.data.order_id, riderId],
+        );
+        if (offerState.rows[0].order_has_pending_offer) {
+          return "handled" as const;
+        }
+        if (offerState.rows[0].rider_received_order) {
+          return "unavailable" as const;
         }
 
         const inserted = await client.query<{ id: string; order_id: string }>(
@@ -174,20 +227,27 @@ internalRouter.post(
           orderId: inserted.rows[0].order_id,
           riderId,
         };
+      });
+
+      if (typeof attempt === "object") {
+        dispatch = attempt;
+        break;
       }
+      if (attempt === "handled") {
+        orderHandled = true;
+        break;
+      }
+    }
 
-      return { status: "no_rider_available" as const };
-    });
-
-    if (!dispatch) {
+    if (orderHandled) {
       res.json({ status: "ok" });
       return;
     }
-    if ("status" in dispatch) {
+    if (!dispatch) {
       console.info("Dispatch found no eligible rider", {
         order_id: body.data.order_id,
       });
-      res.json(dispatch);
+      res.json({ status: "no_rider_available" });
       return;
     }
 

@@ -58,7 +58,7 @@ The restaurant cannot accept an order until its payment status is `SUCCEEDED`. O
 
 Offer acceptance reads the offer's order/rider reference without taking a lock, then acquires locks in the order **riders → orders → dispatch_offers**. It revalidates the offer after acquiring locks, then checks that the order is READY/unassigned and that the rider has capacity. It accepts one offer, expires competing pending offers, assigns `orders.rider_id`, and increments `active_orders_count` in the same transaction. The schema's rider count check is a final guard against exceeding capacity.
 
-The rider-first lock serializes two accepts against one rider's capacity. The order lock serializes competing riders for the same order, so only one transaction can assign it. Locking rows consistently in this order avoids cycles among concurrent accepts. Internal dispatch locks the order before checking for an active offer and creating a candidate; QStash expiry locks its offer, changes it only after expiry, then schedules redispatch outside the transaction.
+The rider-first lock serializes two accepts against one rider's capacity. The order lock serializes competing riders for the same order, so only one transaction can assign it. Locking rows consistently in this order avoids cycles among concurrent accepts. Internal dispatch locks a candidate rider before the order, and counts both accepted active orders and unexpired pending offers against rider capacity. This reserves each rider's remaining slots while QStash callbacks for different orders race. QStash expiry locks its offer, changes it only after expiry, then schedules redispatch outside the transaction.
 
 ### Payment webhooks
 

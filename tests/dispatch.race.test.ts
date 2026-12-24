@@ -33,11 +33,36 @@ test(
       import("../src/db/pool.js"),
       import("../src/modules/auth/jwt.js"),
     ]);
+    const [{ redis }, { qstashClient }] = await Promise.all([
+      import("../src/db/redis.js"),
+      import("../src/config/qstash.js"),
+    ]);
 
     const users: string[] = [];
     const orders: string[] = [];
     const events: string[] = [];
+    const mockedMethods: Array<{
+      target: object;
+      property: string;
+      descriptor: PropertyDescriptor | undefined;
+    }> = [];
     let server: Server | undefined;
+    const overrideMethod = (
+      target: object,
+      property: string,
+      value: unknown,
+    ): void => {
+      mockedMethods.push({
+        target,
+        property,
+        descriptor: Object.getOwnPropertyDescriptor(target, property),
+      });
+      Object.defineProperty(target, property, {
+        configurable: true,
+        writable: true,
+        value,
+      });
+    };
 
     const createUser = async (
       role: "customer" | "restaurant" | "rider",
@@ -183,6 +208,51 @@ test(
         capacityState.rows[0].active_orders_count <= capacityState.rows[0].capacity,
       );
 
+      const dispatchRiders = await Promise.all([
+        createRider(1),
+        createRider(1),
+        createRider(1),
+      ]);
+      const dispatchOrders = await Promise.all([
+        createReadyOrder(customerId, restaurantId),
+        createReadyOrder(customerId, restaurantId),
+        createReadyOrder(customerId, restaurantId),
+      ]);
+      overrideMethod(redis, "geosearch", async () =>
+        dispatchRiders.map((member) => ({ member, distance: 0 })),
+      );
+      overrideMethod(redis, "exists", async () => 1);
+      overrideMethod(qstashClient, "publishJSON", async () => ({
+        messageId: "race-test",
+      }));
+      const dispatchResponses = await Promise.all(
+        dispatchOrders.map((orderId) =>
+          fetch(`${baseUrl}/api/internal/dispatch`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ order_id: orderId }),
+          }),
+        ),
+      );
+      assert.deepEqual(
+        dispatchResponses.map((response) => response.status),
+        [200, 200, 200],
+      );
+      const assignedPendingOffers = await pool.query<{
+        order_id: string;
+        rider_id: string;
+      }>(
+        `SELECT order_id, rider_id FROM dispatch_offers
+         WHERE order_id = ANY($1::uuid[]) AND status = 'PENDING'`,
+        [dispatchOrders],
+      );
+      assert.equal(assignedPendingOffers.rows.length, dispatchOrders.length);
+      assert.equal(
+        new Set(assignedPendingOffers.rows.map((offer) => offer.rider_id)).size,
+        dispatchOrders.length,
+        "concurrent dispatches must reserve distinct capacity-one riders",
+      );
+
       const customerToken = tokenFor(customerId, "customer");
       const idempotencyKey = `race-${randomUUID()}`;
       const orderBody = JSON.stringify({ restaurant_id: restaurantId, total: 25.5 });
@@ -259,6 +329,13 @@ test(
       );
       assert.equal(paid.rows[0].payment_status, "SUCCEEDED");
     } finally {
+      for (const { target, property, descriptor } of mockedMethods.reverse()) {
+        if (descriptor) {
+          Object.defineProperty(target, property, descriptor);
+        } else {
+          Reflect.deleteProperty(target, property);
+        }
+      }
       const activeServer = server;
       if (activeServer?.listening) {
         await new Promise<void>((resolve, reject) => {
