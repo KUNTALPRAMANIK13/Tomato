@@ -28,6 +28,8 @@ interface SimulationStats {
   offersAccepted: number;
   conflicts: number;
   conflictCodes: Record<string, number>;
+  paymentWebhookRetries: number;
+  acceptOrderRetries: number;
   doubleAssignments: number | null;
   ridersWithMultipleAcceptedOffers: number | null;
   readyOrdersWithoutOffers: number | null;
@@ -62,6 +64,16 @@ const actorsSchema = z.object({
   customers: z.array(z.object({ id: z.string().uuid(), token: z.string() })),
 });
 const createdOrderSchema = z.object({ id: z.string().uuid() });
+const orderStatusSchema = z.object({
+  status: z.enum([
+    "PLACED",
+    "ACCEPTED",
+    "READY",
+    "PICKED_UP",
+    "DELIVERED",
+    "CANCELLED",
+  ]),
+});
 const offersSchema = z.object({
   offers: z.array(
     z.object({
@@ -278,6 +290,95 @@ async function createOrderWithRetry(
   }
 }
 
+async function postWebhookWithRetry(
+  baseUrl: string,
+  body: string,
+  signature: string,
+  stats: SimulationStats,
+): Promise<ApiResult> {
+  const maxRetries = 2;
+  for (let attempt = 0; ; attempt += 1) {
+    const result = await apiRequest(
+      baseUrl,
+      "/api/payments/webhook",
+      "POST",
+      undefined,
+      body,
+      { "X-Signature": signature },
+    );
+    if (
+      attempt >= maxRetries ||
+      (result.status < 500 && result.status !== 0)
+    ) {
+      return result;
+    }
+    stats.paymentWebhookRetries += 1;
+    await delay(250 * 2 ** attempt);
+  }
+}
+
+async function acceptOrderWithRetry(
+  baseUrl: string,
+  orderId: string,
+  restaurantToken: string,
+  stats: SimulationStats,
+): Promise<ApiResult> {
+  const maxRetries = 2;
+  let lastResult: ApiResult | undefined;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    const result = await apiRequest(
+      baseUrl,
+      `/api/orders/${orderId}/status`,
+      "POST",
+      restaurantToken,
+      JSON.stringify({ status: "ACCEPTED" }),
+    );
+    lastResult = result;
+    if (result.status === 200) return result;
+
+    const isTransientFailure = result.status >= 500 || result.status === 0;
+    const isTransitionConflict =
+      result.status === 409 &&
+      result.body !== null &&
+      typeof result.body === "object" &&
+      "error" in result.body &&
+      result.body.error !== null &&
+      typeof result.body.error === "object" &&
+      "code" in result.body.error &&
+      result.body.error.code === "INVALID_STATE_TRANSITION";
+    if (!isTransientFailure && !isTransitionConflict) return result;
+
+    const current = await apiRequest(
+      baseUrl,
+      `/api/orders/${orderId}`,
+      "GET",
+      restaurantToken,
+    );
+    if (current.status === 200) {
+      const currentOrder = orderStatusSchema.safeParse(current.body);
+      if (currentOrder.success && currentOrder.data.status === "ACCEPTED") {
+        return { ...result, status: 200, body: current.body };
+      }
+      if (
+        isTransitionConflict ||
+        (currentOrder.success && currentOrder.data.status !== "PLACED")
+      ) {
+        return result;
+      }
+    }
+
+    if (attempt === maxRetries) return result;
+    stats.acceptOrderRetries += 1;
+    await delay(250 * 2 ** attempt);
+  }
+  return lastResult ?? {
+    status: 0,
+    body: null,
+    latencyMs: 0,
+    networkError: "No order acceptance attempt was made",
+  };
+}
+
 function recordResult(
   stats: SimulationStats,
   label: string,
@@ -344,6 +445,8 @@ function printSummary(
           .join(", ") || "none",
     },
     { metric: "Order create retries", value: stats.orderCreateRetries },
+    { metric: "Payment webhook retries", value: stats.paymentWebhookRetries },
+    { metric: "Order acceptance retries", value: stats.acceptOrderRetries },
     { metric: "Double assignments", value: doubleAssignmentValue },
     {
       metric: "Riders with multiple accepted offers",
@@ -618,6 +721,8 @@ async function runSimulation(config: SimulationConfig): Promise<void> {
     offersAccepted: 0,
     conflicts: 0,
     conflictCodes: {},
+    paymentWebhookRetries: 0,
+    acceptOrderRetries: 0,
     doubleAssignments: null,
     ridersWithMultipleAcceptedOffers: null,
     readyOrdersWithoutOffers: null,
@@ -753,13 +858,11 @@ async function runSimulation(config: SimulationConfig): Promise<void> {
           type: "payment.succeeded",
           data: { order_id: order.id, amount: 25.5 },
         });
-        const response = await apiRequest(
+        const response = await postWebhookWithRetry(
           config.baseUrl,
-          "/api/payments/webhook",
-          "POST",
-          undefined,
           body,
-          { "X-Signature": signatureFor(body, paymentSecret) },
+          signatureFor(body, paymentSecret),
+          stats,
         );
         recordResult(stats, `Payment for order ${order.id}`, response, [200]);
         if (response.status !== 200) return null;
@@ -775,12 +878,11 @@ async function runSimulation(config: SimulationConfig): Promise<void> {
       paid,
       config.concurrency,
       async (order): Promise<SimOrder | null> => {
-        const response = await apiRequest(
+        const response = await acceptOrderWithRetry(
           config.baseUrl,
-          `/api/orders/${order.id}/status`,
-          "POST",
+          order.id,
           order.restaurant.token,
-          JSON.stringify({ status: "ACCEPTED" }),
+          stats,
         );
         recordResult(stats, `Accept order ${order.id}`, response, [200]);
         return response.status === 200 ? order : null;
