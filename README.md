@@ -1,330 +1,199 @@
 # Tomato Live
 
-## Day 1 API Verification (`curl`)
+Tomato Live is a serverless food-delivery API built with Node.js, TypeScript, and Express. It provides customer/restaurant/rider authentication, idempotent order creation, signed payment webhooks, race-safe rider dispatch, live tracking, and grounded order support.
 
-Set the deployment or local server URL once:
+**Deployment:** `https://<your-app>.vercel.app`
 
-```bash
-export BASE_URL="<BASE_URL>"
-```
+**API docs:** `https://<your-app>.vercel.app/docs`
 
-### Health
+**Health:** `https://<your-app>.vercel.app/health`
 
-`GET /health` returns HTTP `200` when the app, PostgreSQL, and Redis are available.
+`GET /health` checks the API, Neon Postgres, and Upstash Redis. OpenAPI JSON is at `/openapi.json`.
 
-```bash
-curl --fail-with-body "$BASE_URL/health"
-```
+## Stack and local setup
 
-Expected response:
-
-```json
-{
-  "status": "ok",
-  "checks": {
-    "app": "ok",
-    "postgres": "ok",
-    "redis": "ok"
-  }
-}
-```
-
-If PostgreSQL or Redis is unavailable, the endpoint returns HTTP `503` with the centralized error envelope.
-
-### OpenAPI JSON
+- Node.js 20+ and npm
+- TypeScript, Express 4, Zod, and raw parameterized `pg` SQL
+- Neon pooled Postgres for durable state
+- Upstash Redis REST for rider GEO locations and 60-second online/location TTLs
+- Upstash QStash for asynchronous dispatch and 30-second offer expiry
+- Gemini native function calling for optional support answers, with deterministic tool fallback
+- Vercel Node serverless function at `api/index.ts`
 
 ```bash
-curl --fail-with-body "$BASE_URL/openapi.json"
+git clone <repository-url>
+cd Tomato
+npm install
+cp .env.example .env
+# Fill the placeholders in .env with your own development credentials.
+npm run db:migrate
+npm run dev
 ```
 
-### Swagger UI
+In another terminal:
 
 ```bash
-curl --fail-with-body "$BASE_URL/docs"
+npm run build
+curl --fail-with-body http://localhost:3000/health
+curl --fail-with-body http://localhost:3000/openapi.json
 ```
 
-The response is HTML and loads Swagger UI assets from the CDN.
+On PowerShell, use `Copy-Item .env.example .env` instead of `cp`. If the execution policy blocks `npm.ps1`, invoke npm as `npm.cmd`. The migration creates the schema in the configured database. Never run it against a database unless that is intentional. All required server settings are listed in [.env.example](./.env.example); only `GEMINI_API_KEY` is optional, and the remaining optional settings have defaults.
 
-### Authentication
+| Variable | Purpose | Required |
+| --- | --- | --- |
+| `DATABASE_URL` | Neon pooled PostgreSQL connection string | Yes |
+| `UPSTASH_REDIS_REST_URL` | Upstash Redis REST endpoint | Yes |
+| `UPSTASH_REDIS_REST_TOKEN` | Upstash Redis REST authentication | Yes |
+| `QSTASH_TOKEN` | Publish dispatch and delayed-expiry messages | Yes |
+| `QSTASH_CURRENT_SIGNING_KEY` | Verify QStash callbacks | Yes |
+| `QSTASH_NEXT_SIGNING_KEY` | Verify callbacks during QStash key rotation | Yes |
+| `APP_BASE_URL` | Public base URL used for QStash callbacks | Yes |
+| `JWT_SECRET` | Sign API access tokens (at least 32 characters) | Yes |
+| `PAYMENT_WEBHOOK_SECRET` | Verify payment webhook HMAC signatures | Yes |
+| `GEMINI_API_KEY` | Enable Gemini support; blank selects tool fallback | No |
+| `DISPATCH_RADIUS_KM` | Rider search radius; defaults to `5` | No |
+| `ALLOW_LOCAL_DISPATCH_FALLBACK` | Disable QStash publication for local development; defaults to `false` | No |
+| `GEMINI_MODEL` | Gemini model; defaults to `gemini-3.8-flash` | No |
+| `TRACKING_POLL_INTERVAL_MS` | SSE polling interval, 2000–3000 ms; defaults to `2500` | No |
+| `ENABLE_EVAL_HOOKS` | Enable actor provisioning; defaults to `false` | No |
+| `PORT` | Local server port; defaults to `3000` | No |
 
-The register and login request bodies accept only `email` and `password`. The email must be valid and at most 320 characters; the password must contain between 8 and 128 characters. Registration creates a `customer` account.
+Use placeholders only in `.env.example`; supply actual credentials through an ignored local `.env` or the deployment platform's secret settings.
 
-#### Register
+## Test actors and quick API walkthrough
+
+There are no seeded test accounts or default passwords. Register a customer at `POST /api/auth/register`, or enable eval hooks for disposable evaluation actors. Eval hooks must remain disabled on deployments that should not allow actor creation.
+
+Register and log in with your own test email and password; registration creates a customer account and both endpoints return a JWT:
 
 ```bash
-curl --fail-with-body \
-  -X POST "$BASE_URL/api/auth/register" \
+curl --fail-with-body -X POST "$BASE_URL/api/auth/register" \
   -H "Content-Type: application/json" \
-  -d '{"email":"<user@example.com>","password":"<your-password>"}'
-```
-
-Expected status: HTTP `201`
-
-```json
-{
-  "id": "<UUID>",
-  "role": "customer",
-  "token": "<JWT_TOKEN>"
-}
-```
-
-#### Login
-
-```bash
-curl --fail-with-body \
-  -X POST "$BASE_URL/api/auth/login" \
+  -d '{"email":"<your-test-email>","password":"<your-test-password>"}'
+curl --fail-with-body -X POST "$BASE_URL/api/auth/login" \
   -H "Content-Type: application/json" \
-  -d '{"email":"<user@example.com>","password":"<your-password>"}'
+  -d '{"email":"<your-test-email>","password":"<your-test-password>"}'
 ```
 
-Expected status: HTTP `200`
-
-```json
-{
-  "id": "<UUID>",
-  "role": "customer",
-  "token": "<JWT_TOKEN>"
-}
-```
-
-#### Current user
+For the delivery walkthrough, provision rider, restaurant, and customer tokens with the eval hook:
 
 ```bash
-curl --fail-with-body \
-  "$BASE_URL/api/auth/me" \
-  -H "Authorization: Bearer <JWT_TOKEN>"
-```
-
-Expected status: HTTP `200`
-
-```json
-{
-  "id": "<UUID>",
-  "role": "customer"
-}
-```
-
-### Eval actors
-
-Set `ENABLE_EVAL_HOOKS=true` in the server environment to enable the eval actor route.
-
-```bash
-curl --fail-with-body \
-  -X POST "$BASE_URL/api/eval/actors" \
+export BASE_URL="http://localhost:3000"
+curl --fail-with-body -X POST "$BASE_URL/api/eval/actors" \
   -H "Content-Type: application/json" \
-  -d '{
-    "riders": 2,
-    "restaurants": 2,
-    "customers": 2,
-    "near": {
-      "lat": 22.5,
-      "lng": 88.3
-    },
-    "rider_capacity": 2
-  }'
+  -d '{"riders":2,"restaurants":1,"customers":1,"near":{"lat":22.5,"lng":88.3},"rider_capacity":2}'
 ```
 
-The request is strict: `riders`, `restaurants`, and `customers` are integers from `0` to `1000`; `rider_capacity` is an integer from `1` to `100`; `near.lat` is from `-90` to `90`; and `near.lng` is from `-180` to `180`.
+Set `ENABLE_EVAL_HOOKS=true` in the server environment and restart it before calling the eval route. Copy the returned customer, restaurant, and rider IDs and tokens into the shell variables below. Tokens are short-lived JWTs; there are no fixed login credentials.
 
-Expected status: HTTP `201`
+### Create an order and accept its payment
 
-```json
-{
-  "riders": [
-    {
-      "id": "<RIDER_UUID>",
-      "token": "<JWT_TOKEN>",
-      "capacity": 2
-    }
-  ],
-  "restaurants": [
-    {
-      "id": "<RESTAURANT_UUID>",
-      "token": "<JWT_TOKEN>"
-    }
-  ],
-  "customers": [
-    {
-      "id": "<CUSTOMER_UUID>",
-      "token": "<JWT_TOKEN>"
-    }
-  ]
-}
-```
-
-When `ENABLE_EVAL_HOOKS=false`, the same request returns HTTP `404` before request validation:
-
-```json
-{
-  "error": {
-    "code": "NOT_FOUND",
-    "message": "Route not found",
-    "details": null
-  }
-}
-```
-
-## Day 2 API Verification
-
-These commands use Bash syntax (including Git Bash on Windows). Set the API tokens and IDs from provisioned test actors or the Day 1 eval actors endpoint. The webhook secret must match the server's `PAYMENT_WEBHOOK_SECRET`; do not commit its value.
+The order endpoint requires a customer JWT and an `Idempotency-Key`. Replaying the same key and payload returns the original order; using the key for another payload returns `409 IDEMPOTENCY_KEY_REUSED`.
 
 ```bash
-export CUSTOMER_TOKEN="<CUSTOMER_JWT>"
-export RESTAURANT_TOKEN="<RESTAURANT_JWT>"
-export RESTAURANT_ID="<RESTAURANT_USER_UUID>"
-export PAYMENT_WEBHOOK_SECRET="<SAME_VALUE_AS_SERVER_PAYMENT_WEBHOOK_SECRET>"
-```
+export CUSTOMER_TOKEN="<customer-token-from-eval>"
+export CUSTOMER_ID="<customer-id-from-eval>"
+export RESTAURANT_TOKEN="<restaurant-token-from-eval>"
+export RESTAURANT_ID="<restaurant-id-from-eval>"
+export RIDER_TOKEN="<rider-token-from-eval>"
+export RIDER_ID="<rider-id-from-eval>"
+export PAYMENT_WEBHOOK_SECRET="<same-value-as-server-environment>"
 
-### Create and Replay an Order
-
-Use the same key and payload to verify the cached response. Reusing the key with a different payload must return HTTP `409` with `IDEMPOTENCY_KEY_REUSED`.
-
-```bash
-ORDER_BODY=$(printf '{"restaurant_id":"%s","total":25.50}' "$RESTAURANT_ID")
-IDEMPOTENCY_KEY="tomato-day2-$(date +%s)"
-
-curl --include \
-  -X POST "$BASE_URL/api/orders" \
+curl --fail-with-body -X POST "$BASE_URL/api/orders" \
   -H "Authorization: Bearer $CUSTOMER_TOKEN" \
-  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
+  -H "Idempotency-Key: tomato-quickstart-$(date +%s)" \
   -H "Content-Type: application/json" \
-  --data "$ORDER_BODY"
-
-curl --include \
-  -X POST "$BASE_URL/api/orders" \
-  -H "Authorization: Bearer $CUSTOMER_TOKEN" \
-  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
-  -H "Content-Type: application/json" \
-  --data "$ORDER_BODY"
-
-CONFLICT_BODY=$(printf '{"restaurant_id":"%s","total":26.00}' "$RESTAURANT_ID")
-curl --include \
-  -X POST "$BASE_URL/api/orders" \
-  -H "Authorization: Bearer $CUSTOMER_TOKEN" \
-  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
-  -H "Content-Type: application/json" \
-  --data "$CONFLICT_BODY"
+  -d "{\"restaurant_id\":\"$RESTAURANT_ID\",\"total\":25.50}"
 ```
 
-Copy the `id` from the first `201` response into `ORDER_ID` before continuing:
+Copy the response `id` into `ORDER_ID`. Sign the exact JSON body bytes with the configured webhook secret. This sends the payment event once; replaying the same body and event ID returns `{"received":true,"duplicate":true}`.
 
 ```bash
-export ORDER_ID="<ORDER_UUID_FROM_CREATE_RESPONSE>"
+export ORDER_ID="<order-id-from-create-response>"
+node -e 'const crypto=require("node:crypto");const body=JSON.stringify({id:`tomato-payment-${Date.now()}`,type:"payment.succeeded",data:{order_id:process.env.ORDER_ID,amount:25.5}});const t=Math.floor(Date.now()/1000);const digest=crypto.createHmac("sha256",process.env.PAYMENT_WEBHOOK_SECRET).update(`${t}.${body}`).digest("hex");const headers={"content-type":"application/json","x-signature":`t=${t},v1=${digest}`};(async()=>{for(const label of ["first","replay"]){const response=await fetch(`${process.env.BASE_URL}/api/payments/webhook`,{method:"POST",headers,body});console.log(label,response.status,await response.text())}})().catch(console.error)'
 ```
 
-On a still-`PLACED` order whose payment is pending, acceptance must fail with HTTP `409` and `PAYMENT_REQUIRED`:
+The restaurant can advance the paid order. `READY` automatically queues QStash dispatch unless local fallback mode is enabled.
 
 ```bash
-curl --include \
-  -X POST "$BASE_URL/api/orders/$ORDER_ID/status" \
-  -H "Authorization: Bearer $RESTAURANT_TOKEN" \
-  -H "Content-Type: application/json" \
-  --data '{"status":"ACCEPTED"}'
+curl --fail-with-body -X POST "$BASE_URL/api/orders/$ORDER_ID/status" \
+  -H "Authorization: Bearer $RESTAURANT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"status":"ACCEPTED"}'
+curl --fail-with-body -X POST "$BASE_URL/api/orders/$ORDER_ID/status" \
+  -H "Authorization: Bearer $RESTAURANT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"status":"READY"}'
 ```
 
-## Day 3 API Verification
-
-Set these in the server environment:
-
-```text
-QSTASH_TOKEN=<QSTASH_TOKEN>
-QSTASH_CURRENT_SIGNING_KEY=<CURRENT_SIGNING_KEY>
-QSTASH_NEXT_SIGNING_KEY=<NEXT_SIGNING_KEY>
-APP_BASE_URL=<PUBLIC_APP_BASE_URL>
-DISPATCH_RADIUS_KM=5
-ALLOW_LOCAL_DISPATCH_FALLBACK=true # local development only
-```
-
-Set rider credentials and IDs:
+### Rider location, offers, and acceptance
 
 ```bash
-export RIDER_TOKEN="<RIDER_JWT>"
-export RIDER_ID="<RIDER_USER_UUID>"
-export LAT="22.5"
-export LNG="88.3"
-```
-
-Update location:
-
-```bash
-curl --include \
-  -X POST "$BASE_URL/api/riders/$RIDER_ID/location" \
-  -H "Authorization: Bearer $RIDER_TOKEN" \
-  -H "Content-Type: application/json" \
-  --data "{\"lat\":$LAT,\"lng\":$LNG}"
-```
-
-List active offers:
-
-```bash
-curl --include \
-  "$BASE_URL/api/riders/$RIDER_ID/offers" \
+curl --fail-with-body -X POST "$BASE_URL/api/riders/$RIDER_ID/location" \
+  -H "Authorization: Bearer $RIDER_TOKEN" -H "Content-Type: application/json" \
+  -d '{"lat":22.5,"lng":88.3}'
+curl --fail-with-body "$BASE_URL/api/riders/$RIDER_ID/offers" \
   -H "Authorization: Bearer $RIDER_TOKEN"
 ```
 
-Accept an offer, then repeat it to verify the conflict:
+Copy an offer's `offer_id` and accept it:
 
 ```bash
-export OFFER_ID="<OFFER_UUID>"
-
-curl --include \
-  -X POST "$BASE_URL/api/riders/$RIDER_ID/offers/$OFFER_ID/accept" \
-  -H "Authorization: Bearer $RIDER_TOKEN"
-
-curl --include \
-  -X POST "$BASE_URL/api/riders/$RIDER_ID/offers/$OFFER_ID/accept" \
+export OFFER_ID="<offer-id-from-list>"
+curl --fail-with-body -X POST "$BASE_URL/api/riders/$RIDER_ID/offers/$OFFER_ID/accept" \
   -H "Authorization: Bearer $RIDER_TOKEN"
 ```
 
-The repeated acceptance should return HTTP `409` with `OFFER_NOT_PENDING`.
+### Tracking SSE and AI support
 
-### Sign and Replay a Payment Webhook
-
-Node.js 18 or newer is required for the built-in `fetch`. This one-liner uses a fresh event ID per run, signs the exact serialized body bytes, posts it twice to check duplicate handling, then posts an invalid signature (expected HTTP `401`, `INVALID_WEBHOOK_SIGNATURE`).
-
-```bash
-node -e 'const crypto=require("node:crypto");const body=JSON.stringify({id:`tomato-day2-payment-${Date.now()}`,type:"payment.succeeded",data:{order_id:process.env.ORDER_ID,amount:25.5}});const t=Math.floor(Date.now()/1000);const sig=`t=${t},v1=${crypto.createHmac("sha256",process.env.PAYMENT_WEBHOOK_SECRET).update(Buffer.concat([Buffer.from(`${t}.`),Buffer.from(body)])).digest("hex")}`;const url=`${process.env.BASE_URL}/api/payments/webhook`;(async()=>{for(const [label,signature] of [["valid",sig],["duplicate",sig],["invalid",`t=${t},v1=${"0".repeat(64)}`]]){const response=await fetch(url,{method:"POST",headers:{"content-type":"application/json","x-signature":signature},body});console.log(label,response.status,await response.text())}})().catch(console.error)'
-```
-
-The first webhook response marks the payment `SUCCEEDED`; the replay returns `{ "received": true, "duplicate": true }`. After that, the restaurant can perform the legal transitions. The final request is deliberately illegal and must return HTTP `409` with `INVALID_STATE_TRANSITION`.
-
-```bash
-curl --include \
-  -X POST "$BASE_URL/api/orders/$ORDER_ID/status" \
-  -H "Authorization: Bearer $RESTAURANT_TOKEN" \
-  -H "Content-Type: application/json" \
-  --data '{"status":"ACCEPTED"}'
-
-curl --include \
-  -X POST "$BASE_URL/api/orders/$ORDER_ID/status" \
-  -H "Authorization: Bearer $RESTAURANT_TOKEN" \
-  -H "Content-Type: application/json" \
-  --data '{"status":"READY"}'
-
-curl --include \
-  -X POST "$BASE_URL/api/orders/$ORDER_ID/status" \
-  -H "Authorization: Bearer $RESTAURANT_TOKEN" \
-  -H "Content-Type: application/json" \
-  --data '{"status":"ACCEPTED"}'
-```
-
-## Day 4 Live Tracking and Support
-
-The tracking stream requires an order-owning customer, restaurant, assigned rider, or admin JWT. It polls every `TRACKING_POLL_INTERVAL_MS` (2000–3000 ms, default 2500), closes after about 25 seconds with a `reconnect` event, and emits terminal `order_update` and `done` events. Use `curl -N` to observe the stream:
+The tracking stream authorizes the customer, restaurant, assigned rider, or an admin. It polls for up to 25 seconds, then emits `reconnect`; terminal orders emit `order_update` and `done`.
 
 ```bash
 curl -N "$BASE_URL/api/orders/$ORDER_ID/track" \
   -H "Authorization: Bearer $CUSTOMER_TOKEN"
+curl --fail-with-body -X POST "$BASE_URL/api/support/ask" \
+  -H "Authorization: Bearer $CUSTOMER_TOKEN" -H "Content-Type: application/json" \
+  -d "{\"order_id\":\"$ORDER_ID\",\"question\":\"Where is my order?\"}"
 ```
 
-Ask order support as the owning customer or an admin:
+Support uses real order/timeline/rider tools and a deterministic delay classifier. When configured, Gemini may call the declared support tools; without a key or when Gemini is unavailable, the response uses `tool_fallback`. Customer drop-off coordinates are not stored, so the picked-up ETA uses the restaurant as a documented proxy.
+
+API errors use the common envelope `{"error":{"code":"...","message":"...","details":null}}`. Validation errors may include structured `details`.
+
+## Feature status
+
+“Implemented” means the route/code is present; deployment still requires the corresponding environment settings and services.
+
+| ID | Status | Contract endpoints | Notes |
+| --- | --- | --- | --- |
+| M1 | Implemented | `GET /health`, `GET /docs`, `GET /openapi.json` | Dependency health checks and Swagger UI/OpenAPI |
+| M2 | Implemented | `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me` | Customer registration and JWT authentication |
+| M3 | Implemented | `POST /api/orders`, `GET /api/orders/:id`, `POST /api/orders/:id/status`, `POST /api/payments/webhook` | Idempotency, legal status transitions, payment gate, signed webhook |
+| M4 | Implemented | `POST /api/riders/:id/location`, `GET /api/riders/:id/offers`, `POST /api/riders/:id/offers/:offerId/accept`, `POST /api/internal/dispatch`, `POST /api/internal/offers/:offerId/expire` | Geo dispatch, capacity-safe acceptance, QStash callbacks |
+| M5 | Implemented | `GET /api/orders/:id/track` | Polling-backed server-sent events and Haversine ETA |
+| M6 | Implemented; gated | `POST /api/eval/actors` | Creates temporary test actors only when `ENABLE_EVAL_HOOKS=true` |
+| M7 | Implemented; Gemini optional | `POST /api/support/ask` | Tool calling with deterministic tool-backed fallback |
+| G1 | Added; opt-in integration run | `npm run test:race` | Concurrent assignment, capacity, order-idempotency, and webhook invariants; skipped unless explicitly enabled |
+| G2 | Added | `npm run simulate` | Bounded API simulator; `dry-dispatch` avoids READY/QStash and full mode caps READY transitions |
+
+## Race tests and simulator
+
+The race tests write temporary fixtures to `DATABASE_URL` and delete them afterward. They are skipped by default so builds and CI do not mutate a database. Apply migrations first and opt in only with a disposable/test database:
 
 ```bash
-curl --fail-with-body \
-  -X POST "$BASE_URL/api/support/ask" \
-  -H "Authorization: Bearer $CUSTOMER_TOKEN" \
-  -H "Content-Type: application/json" \
-  --data "{\"order_id\":\"$ORDER_ID\",\"question\":\"Where is my order?\"}"
+npm run test:race
+RUN_INTEGRATION_TESTS=true npm run test:race
 ```
 
-Set `GEMINI_API_KEY` to enable Gemini native function calling; `GEMINI_MODEL` defaults to `gemini-2.5-flash`. With no key, or if Gemini fails or is rate-limited, the endpoint responds using the same real DB/Redis tools in `tool_fallback` mode. Customer delivery coordinates are not stored yet, so the `PICKED_UP` ETA uses restaurant coordinates as a documented drop-off proxy.
+The first command reports the integration case as skipped; the second runs it. On PowerShell, set the opt-in with `$env:RUN_INTEGRATION_TESTS="true"; npm.cmd run test:race`. The test is skipped when `NODE_ENV=production`.
+
+The simulator also writes actors/orders and requires an enabled eval endpoint and `PAYMENT_WEBHOOK_SECRET`. Start the configured API first. Its defaults are 200 orders, 100 riders, concurrency 10, and at most 10 orders advanced to `READY`. Each READY order can publish a dispatch message and a delayed expiry message; set `--max-dispatch` conservatively. `dry-dispatch` creates and pays orders, advances them to `ACCEPTED`, then stops before READY can publish QStash messages.
+
+```bash
+npm run simulate -- --help
+npm run simulate -- --orders 5 --riders 5 --mode dry-dispatch
+npm run simulate -- --orders 20 --riders 10 --concurrency 5 --mode full --max-dispatch 2
+```
+
+## AI usage log
+
+M7 optionally calls Gemini `gemini-3.8-flash` with native function calling for `get_order_status`, `get_order_timeline`, and `get_rider_eta`. The API authorizes the order before the model call, validates tool arguments against that order, and falls back to deterministic `tool_fallback` output based on the same verified tool results. AI assistance was used to help implement and document this Day 5 work; generated changes are type-checked and the race suite is explicitly opt-in because it writes to a database.
