@@ -1,4 +1,4 @@
-import { Router } from "express";
+import { Router, type RequestHandler } from "express";
 import { createHmac, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { env } from "../../config/env.js";
@@ -43,10 +43,68 @@ const paymentSignatureSchema = z
   })
   .strict();
 
+const paymentSignaturesSchema = z
+  .object({
+    events: z.array(paymentSignatureSchema).min(1).max(300),
+  })
+  .strict()
+  .superRefine(({ events }, context) => {
+    if (new Set(events.map(({ id }) => id)).size !== events.length) {
+      context.addIssue({
+        code: "custom",
+        message: "Payment event IDs must be unique",
+      });
+    }
+    if (
+      new Set(events.map(({ data }) => data.order_id)).size !== events.length
+    ) {
+      context.addIssue({
+        code: "custom",
+        message: "Each payment event must reference a unique order",
+      });
+    }
+  });
+
+const evalAuditSchema = z
+  .object({
+    order_ids: z.array(z.uuid()).min(1).max(300),
+  })
+  .strict()
+  .refine(
+    ({ order_ids }) => new Set(order_ids).size === order_ids.length,
+    "Order IDs must be unique",
+  );
+
 interface Actor {
   id: string;
   token: string;
   capacity?: number;
+}
+
+interface PaymentOrderRow {
+  id: string;
+  total: string;
+  status: string;
+  payment_status: string;
+}
+
+const requireEvalHooks: RequestHandler = (_req, _res, next) => {
+  if (env.ENABLE_EVAL_HOOKS !== "true") {
+    next(new AppError(404, "NOT_FOUND", "Route not found"));
+    return;
+  }
+  next();
+};
+
+function signPaymentEvent(
+  event: z.infer<typeof paymentSignatureSchema>,
+): { body: string; signature: string } {
+  const body = JSON.stringify(event);
+  const timestamp = Math.floor(Date.now() / 1000).toString();
+  const digest = createHmac("sha256", env.PAYMENT_WEBHOOK_SECRET)
+    .update(`${timestamp}.${body}`)
+    .digest("hex");
+  return { body, signature: `t=${timestamp},v1=${digest}` };
 }
 
 function offsetCoordinate(value: number, index: number, span: number): number {
@@ -61,13 +119,7 @@ export const evalRouter = Router();
 
 evalRouter.post(
   "/actors",
-  (req, res, next) => {
-    if (env.ENABLE_EVAL_HOOKS !== "true") {
-      next(new AppError(404, "NOT_FOUND", "Route not found"));
-      return;
-    }
-    next();
-  },
+  requireEvalHooks,
   validate("body", actorsSchema),
   asyncHandler(async (req, res) => {
     const input = actorsSchema.parse(req.body);
@@ -172,13 +224,7 @@ evalRouter.post(
 
 evalRouter.post(
   "/payment-signature",
-  (req, res, next) => {
-    if (env.ENABLE_EVAL_HOOKS !== "true") {
-      next(new AppError(404, "NOT_FOUND", "Route not found"));
-      return;
-    }
-    next();
-  },
+  requireEvalHooks,
   authenticate,
   validate("body", paymentSignatureSchema),
   asyncHandler(async (req, res) => {
@@ -220,14 +266,135 @@ evalRouter.post(
       );
     }
 
-    const body = JSON.stringify(event);
-    const timestamp = Math.floor(Date.now() / 1000).toString();
-    const digest = createHmac("sha256", env.PAYMENT_WEBHOOK_SECRET)
-      .update(`${timestamp}.${body}`)
-      .digest("hex");
+    res.json(signPaymentEvent(event));
+  }),
+);
+
+evalRouter.post(
+  "/payment-signatures",
+  requireEvalHooks,
+  authenticate,
+  validate("body", paymentSignaturesSchema),
+  asyncHandler(async (req, res) => {
+    const actor = req.user!;
+    if (actor.role !== "customer" || actor.evalActor !== true) {
+      throw new AppError(
+        403,
+        "FORBIDDEN",
+        "Only an evaluation customer can sign test payment events",
+      );
+    }
+
+    const { events } = paymentSignaturesSchema.parse(req.body);
+    const orderIds = events.map(({ data }) => data.order_id);
+    const orders = await pool.query<PaymentOrderRow>(
+      `SELECT id, total, status, payment_status
+       FROM orders
+       WHERE customer_id = $1 AND id = ANY($2::uuid[])`,
+      [actor.id, orderIds],
+    );
+    if (orders.rowCount !== events.length) {
+      throw new AppError(
+        404,
+        "ORDER_NOT_FOUND",
+        "One or more evaluation orders were not found",
+      );
+    }
+
+    const ordersById = new Map(orders.rows.map((order) => [order.id, order]));
+    const signedEvents = events.map((event) => {
+      const order = ordersById.get(event.data.order_id);
+      if (!order) {
+        throw new AppError(
+          404,
+          "ORDER_NOT_FOUND",
+          "One or more evaluation orders were not found",
+        );
+      }
+      if (Number(order.total) !== event.data.amount) {
+        throw new AppError(
+          409,
+          "PAYMENT_AMOUNT_MISMATCH",
+          "The payment amount does not match the order total",
+        );
+      }
+      if (order.status !== "PLACED" || order.payment_status !== "PENDING") {
+        throw new AppError(
+          409,
+          "TEST_PAYMENT_NOT_ALLOWED",
+          "A test payment can only be signed for an unpaid PLACED evaluation order",
+        );
+      }
+      return {
+        event_id: event.id,
+        order_id: event.data.order_id,
+        ...signPaymentEvent(event),
+      };
+    });
+
+    res.json({ events: signedEvents });
+  }),
+);
+
+evalRouter.post(
+  "/audit",
+  requireEvalHooks,
+  authenticate,
+  validate("body", evalAuditSchema),
+  asyncHandler(async (req, res) => {
+    const actor = req.user!;
+    if (actor.role !== "customer" || actor.evalActor !== true) {
+      throw new AppError(
+        403,
+        "FORBIDDEN",
+        "Only an evaluation customer can audit evaluation orders",
+      );
+    }
+
+    const { order_ids: orderIds } = evalAuditSchema.parse(req.body);
+    const ownedOrders = await pool.query<{ count: number }>(
+      `SELECT COUNT(*)::int AS count
+       FROM orders
+       WHERE customer_id = $1 AND id = ANY($2::uuid[])`,
+      [actor.id, orderIds],
+    );
+    if (ownedOrders.rows[0].count !== orderIds.length) {
+      throw new AppError(
+        404,
+        "ORDER_NOT_FOUND",
+        "One or more evaluation orders were not found",
+      );
+    }
+
+    const [orderAssignments, riderAssignments] = await Promise.all([
+      pool.query<{ count: number }>(
+        `SELECT COUNT(*)::int AS count
+         FROM (
+           SELECT order_id
+           FROM dispatch_offers
+           WHERE order_id = ANY($1::uuid[]) AND status = 'ACCEPTED'
+           GROUP BY order_id
+           HAVING COUNT(*) > 1
+         ) AS duplicate_orders`,
+        [orderIds],
+      ),
+      pool.query<{ count: number }>(
+        `SELECT COUNT(*)::int AS count
+         FROM (
+           SELECT rider_id
+           FROM dispatch_offers
+           WHERE order_id = ANY($1::uuid[]) AND status = 'ACCEPTED'
+           GROUP BY rider_id
+           HAVING COUNT(*) > 1
+         ) AS reused_riders`,
+        [orderIds],
+      ),
+    ]);
+
     res.json({
-      body,
-      signature: `t=${timestamp},v1=${digest}`,
+      orders_audited: orderIds.length,
+      double_assignments: orderAssignments.rows[0].count,
+      riders_with_multiple_accepted_offers: riderAssignments.rows[0].count,
     });
   }),
 );

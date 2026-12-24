@@ -1,6 +1,6 @@
 import "dotenv/config";
 import assert from "node:assert/strict";
-import { createHmac, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
@@ -21,12 +21,28 @@ const createdOrderSchema = z.object({
 const errorSchema = z.object({
   error: z.object({ code: z.string() }),
 });
+const signedPaymentBatchSchema = z.object({
+  events: z.array(
+    z.object({
+      event_id: z.string(),
+      order_id: z.string().uuid(),
+      body: z.string(),
+      signature: z.string(),
+    }),
+  ),
+});
+const evalAuditSchema = z.object({
+  orders_audited: z.number().int(),
+  double_assignments: z.number().int(),
+  riders_with_multiple_accepted_offers: z.number().int(),
+});
 
 test(
   "dispatch, capacity, order-idempotency, and webhook races",
   { skip: skipReason },
   async () => {
     process.env.ALLOW_LOCAL_DISPATCH_FALLBACK = "true";
+    process.env.ENABLE_EVAL_HOOKS = "true";
 
     const [{ app }, { pool }, { signToken }] = await Promise.all([
       import("../src/app.js"),
@@ -287,20 +303,37 @@ test(
       );
       assert.equal(idempotencyCount.rows[0].count, "1");
 
-      const webhookSecret = process.env.PAYMENT_WEBHOOK_SECRET;
-      assert.ok(webhookSecret, "PAYMENT_WEBHOOK_SECRET must be configured");
       const eventId = `race-${randomUUID()}`;
       events.push(eventId);
-      const webhookBody = JSON.stringify({
+      const paymentEvent = {
         id: eventId,
         type: "payment.succeeded",
         data: { order_id: createdBodies[0].id, amount: 25.5 },
+      };
+      const evalCustomerToken = signToken({
+        id: customerId,
+        role: "customer",
+        evalActor: true,
       });
-      const timestamp = Math.floor(Date.now() / 1000).toString();
-      const digest = createHmac("sha256", webhookSecret)
-        .update(`${timestamp}.${webhookBody}`)
-        .digest("hex");
-      const signature = `t=${timestamp},v1=${digest}`;
+      const signedBatchResponse = await fetch(
+        `${baseUrl}/api/eval/payment-signatures`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${evalCustomerToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ events: [paymentEvent] }),
+        },
+      );
+      assert.equal(signedBatchResponse.status, 200);
+      const signedBatch = signedPaymentBatchSchema.parse(
+        await signedBatchResponse.json(),
+      );
+      assert.equal(signedBatch.events[0].event_id, eventId);
+      assert.equal(signedBatch.events[0].order_id, createdBodies[0].id);
+      const webhookBody = signedBatch.events[0].body;
+      const signature = signedBatch.events[0].signature;
       const postWebhook = () =>
         fetch(`${baseUrl}/api/payments/webhook`, {
           method: "POST",
@@ -328,6 +361,33 @@ test(
         [createdBodies[0].id],
       );
       assert.equal(paid.rows[0].payment_status, "SUCCEEDED");
+
+      const unauthorizedAudit = await fetch(`${baseUrl}/api/eval/audit`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${customerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ order_ids: [createdBodies[0].id] }),
+      });
+      assert.equal(unauthorizedAudit.status, 403);
+      const auditResponse = await fetch(`${baseUrl}/api/eval/audit`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${evalCustomerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ order_ids: [createdBodies[0].id] }),
+      });
+      assert.equal(auditResponse.status, 200);
+      assert.deepEqual(
+        evalAuditSchema.parse(await auditResponse.json()),
+        {
+          orders_audited: 1,
+          double_assignments: 0,
+          riders_with_multiple_accepted_offers: 0,
+        },
+      );
     } finally {
       for (const { target, property, descriptor } of mockedMethods.reverse()) {
         if (descriptor) {

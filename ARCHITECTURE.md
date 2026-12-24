@@ -21,7 +21,7 @@ flowchart LR
   Vercel <-->|"support function calling"| Gemini
 ```
 
-Vercel routes `/demo`, `/health`, and API paths to the same Express handler. `/demo` serves an inline guided API runner and evaluation scorecard without requiring static asset paths. The eval-only payment signer requires an evaluation-customer JWT, checks order ownership and exact amount, and never returns `PAYMENT_WEBHOOK_SECRET`. The app preserves raw request bytes for payment webhooks and QStash callbacks before JSON parsing.
+Vercel routes `/demo`, `/health`, and API paths to the same Express handler. `/demo` serves an inline backend simulator without requiring static asset paths. The eval-only batch payment signer requires an evaluation-customer JWT, checks ownership and exact amounts for unpaid orders, and never returns `PAYMENT_WEBHOOK_SECRET`. The assignment audit only reports aggregates for orders owned by that eval customer. The app preserves raw request bytes for payment webhooks and QStash callbacks before JSON parsing.
 
 ## Data model
 
@@ -86,7 +86,7 @@ The deterministic classifier identifies payment pending, restaurant acceptance/p
 
 - **Polling-backed SSE instead of Redis TCP Pub/Sub:** Vercel executions are short-lived and Upstash is accessed over REST. Periodic reads keep tracking compatible with serverless execution without a persistent TCP subscription.
 - **QStash instead of in-process loops:** `while (true)` timers are not reliable in short-lived serverless functions. QStash provides durable callbacks and delayed 30-second offer expiry.
-- **Quota guardrails:** Eval actors and the simulator are explicit opt-ins. The simulator batches requests with concurrency 25 by default (maximum 40) and limits `READY` transitions to 10; each READY order may publish a dispatch and a delayed-expiry message. `dry-dispatch` advances orders and seeds offers directly in Neon, bypassing QStash while exercising the normal rider acceptance endpoint. Configure a smaller `--max-dispatch` to fit the deployment's QStash budget, and use only a disposable/test database.
+- **Quota guardrails:** Eval actors and the simulator are explicit opt-ins. The browser simulator defaults to 200 orders and 100 riders, bounds request concurrency, and caps `READY` transitions at 10. The CLI batches at concurrency 25 by default (maximum 40) and also limits READY transitions to 10; each READY order may publish a dispatch and a delayed-expiry message. CLI `dry-dispatch` advances orders and seeds offers directly in Neon, bypassing QStash while exercising the normal rider acceptance endpoint. Use only a disposable/test database.
 - **Haversine ETA instead of an external maps API:** It avoids another credential, dependency, and usage quota. It is an approximate straight-line estimate, not route-aware navigation.
 - **Raw `pg` SQL instead of Prisma:** The schema is small and explicit transaction boundaries, row-lock order, unique idempotency constraints, and Postgres-native concurrency behavior are central to correctness. Parameterized `pg` queries keep these operations visible without an ORM layer.
-- **Small pooled connections:** Neon uses a pooled connection URL and the API's `pg.Pool` is capped at five connections per server instance, fitting serverless usage better than a large persistent pool.
+- **Bounded pooled connections:** Neon uses a pooled connection URL and the API's `pg.Pool` is capped at ten connections per server instance with a bounded acquisition timeout, balancing concurrent simulator traffic against serverless connection growth.

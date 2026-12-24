@@ -4,11 +4,11 @@ Tomato Live is a serverless food-delivery API built with Node.js, TypeScript, an
 
 **Deployment:** `https://<your-app>.vercel.app`
 
-**Guided API demo:** `https://<your-app>.vercel.app/demo`
+**Backend simulator:** `https://<your-app>.vercel.app/demo`
 
 **Health:** `https://<your-app>.vercel.app/health`
 
-`GET /health` checks the API, Neon Postgres, and Upstash Redis. The site root redirects to `/demo`, a guided one-order runner followed by the evaluation scorecard.
+`GET /health` checks the API, Neon Postgres, and Upstash Redis. The site root redirects to `/demo`, an interactive backend simulator configured for 200 orders and 100 moving riders by default.
 
 ## Stack and local setup
 
@@ -56,7 +56,7 @@ On PowerShell, use `Copy-Item .env.example .env` instead of `cp`. If the executi
 | `ALLOW_LOCAL_DISPATCH_FALLBACK` | Disable QStash publication for local development; defaults to `false` | No |
 | `GEMINI_MODEL` | Gemini model; defaults to `gemini-3.8-flash` | No |
 | `TRACKING_POLL_INTERVAL_MS` | SSE polling interval, 2000–3000 ms; defaults to `2500` | No |
-| `ENABLE_EVAL_HOOKS` | Enable test actor provisioning and the guided demo; defaults to `false` | No |
+| `ENABLE_EVAL_HOOKS` | Enable test actor provisioning and simulator-only signing/audit endpoints; defaults to `false` | No |
 | `PORT` | Local server port; defaults to `3000` | No |
 
 Use placeholders only in `.env.example`; supply actual credentials through an ignored local `.env` or the deployment platform's secret settings.
@@ -87,7 +87,7 @@ curl --fail-with-body -X POST "$BASE_URL/api/eval/actors" \
 
 Set `ENABLE_EVAL_HOOKS=true` in the server environment and restart it before calling the eval route. Copy the returned customer, restaurant, and rider IDs and tokens into the shell variables below. Tokens are short-lived JWTs; there are no fixed login credentials.
 
-The guided runner at `/demo` requires `ENABLE_EVAL_HOOKS=true`. After explicit confirmation, it creates three evaluation actors and one test order, then exercises the signed payment webhook, QStash dispatch, rider acceptance, and tracking stream. The records persist in the configured database. Payment signing occurs server-side and is limited to an evaluation customer token and that customer's matching order; the webhook secret is never returned to the browser. No real payment is charged.
+The simulator at `/demo` requires `ENABLE_EVAL_HOOKS=true`. After explicit confirmation, it provisions up to 100 riders, one evaluation customer, and restaurants, then creates up to 300 orders, signs payment events server-side, advances paid orders, and dispatches at most 10 through QStash. It sends moving location pings and checks auth/validation, idempotency, forged/replayed webhooks, assignment uniqueness, SSE tracking, and optional AI support. Records persist in the configured database; no real payment is charged. JWTs stay in page memory, and the payment secret is never sent to the browser. Optional admin JWT input is cleared after its role check.
 
 ### Create an order and accept its payment
 
@@ -167,15 +167,15 @@ API errors use the common envelope `{"error":{"code":"...","message":"...","deta
 
 | ID | Status | Contract endpoints | Notes |
 | --- | --- | --- | --- |
-| M1 | Implemented | `GET /health`, `GET /demo` | Dependency health checks and inline evaluation scorecard |
-| M2 | Implemented | `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me` | Customer registration and JWT authentication |
-| M3 | Implemented | `POST /api/orders`, `GET /api/orders/:id`, `POST /api/orders/:id/status`, `POST /api/payments/webhook` | Idempotency, legal status transitions, payment gate, signed webhook |
+| M1 | Implemented | `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`, `GET /health`, `GET /demo` | JWT roles, validation/error checks, dependency health, and live simulator UI |
+| M2 | Implemented | `POST /api/orders`, `GET /api/orders/:id`, `POST /api/orders/:id/status` | Idempotency, legal status transitions, payment gate |
+| M3 | Implemented | `POST /api/riders/:id/location` | Redis GEO positions, rider-online TTL, and offline detection |
 | M4 | Implemented | `POST /api/riders/:id/location`, `GET /api/riders/:id/offers`, `POST /api/riders/:id/offers/:offerId/accept`, `POST /api/internal/dispatch`, `POST /api/internal/offers/:offerId/expire` | Geo dispatch, capacity-safe acceptance, QStash callbacks |
 | M5 | Implemented | `GET /api/orders/:id/track` | Polling-backed server-sent events and Haversine ETA |
-| M6 | Implemented; gated | `POST /api/eval/actors`, `POST /api/eval/payment-signature` | Creates test actors and signs only matching evaluation-customer payment events when `ENABLE_EVAL_HOOKS=true` |
+| M6 | Implemented; gated | `POST /api/payments/webhook`, `POST /api/eval/actors`, `POST /api/eval/payment-signature`, `POST /api/eval/payment-signatures`, `POST /api/eval/audit` | Raw-body HMAC/replay protection; eval-only batch signing and owner-scoped assignment audit |
 | M7 | Implemented; Gemini optional | `POST /api/support/ask` | Tool calling with deterministic tool-backed fallback |
-| G1 | Added; opt-in integration run | `npm run test:race` | Concurrent assignment, capacity, order-idempotency, and webhook invariants; skipped unless explicitly enabled |
-| G2 | Added | `npm run simulate` | Bounded API simulator; `dry-dispatch` seeds READY offers without QStash, full mode caps READY transitions |
+| G1 | Added; opt-in integration run | `npm run test:race` | Concurrent assignment, capacity, order-idempotency, webhook replay, and eval signing/audit checks; skipped unless explicitly enabled |
+| G2 | Added | `GET /demo`, `npm run simulate` | Browser defaults to 200 orders/100 riders; configurable CLI simulator, moving pings, bounded concurrency, QStash cap |
 
 ## Race tests and simulator
 
