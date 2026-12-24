@@ -337,9 +337,7 @@ ordersRouter.post(
         restaurant_id: result.order.restaurant_id,
         status: "READY" as const,
       };
-      queueMicrotask(() => {
-        void onOrderReady(readyOrder);
-      });
+      await onOrderReady(readyOrder);
     }
     res.json(result.order);
   }),

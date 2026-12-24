@@ -5,7 +5,7 @@ import { redis } from "./db/redis.js";
 import { errorHandler, notFoundHandler } from "./middleware/error-handler.js";
 import { authRouter } from "./modules/auth/routes.js";
 import { evalRouter } from "./modules/eval/routes.js";
-import { docsRouter } from "./modules/docs/routes.js";
+import { DEMO_HTML } from "./modules/demo/page.js";
 import { ordersRouter } from "./modules/orders/routes.js";
 import { paymentsRouter } from "./modules/payments/routes.js";
 import { ridersRouter } from "./modules/riders/routes.js";
@@ -55,7 +55,12 @@ app.get("/health", async (_req, res, next) => {
   res.json({ status: "ok", checks });
 });
 
-app.use(docsRouter);
+app.get("/", (_req, res) => {
+  res.redirect(302, "/demo");
+});
+app.get("/demo", (_req, res) => {
+  res.type("html").send(DEMO_HTML);
+});
 app.use("/api/auth", authRouter);
 app.use("/api/eval", evalRouter);
 app.use("/api/orders", ordersRouter);

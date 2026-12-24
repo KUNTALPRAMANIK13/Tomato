@@ -4,11 +4,11 @@ Tomato Live is a serverless food-delivery API built with Node.js, TypeScript, an
 
 **Deployment:** `https://<your-app>.vercel.app`
 
-**API docs:** `https://<your-app>.vercel.app/docs`
+**Interactive tracking demo:** `https://<your-app>.vercel.app/demo`
 
 **Health:** `https://<your-app>.vercel.app/health`
 
-`GET /health` checks the API, Neon Postgres, and Upstash Redis. OpenAPI JSON is at `/openapi.json`.
+`GET /health` checks the API, Neon Postgres, and Upstash Redis. The site root redirects to `/demo`.
 
 ## Stack and local setup
 
@@ -35,7 +35,7 @@ In another terminal:
 ```bash
 npm run build
 curl --fail-with-body http://localhost:3000/health
-curl --fail-with-body http://localhost:3000/openapi.json
+curl --fail-with-body http://localhost:3000/demo
 ```
 
 On PowerShell, use `Copy-Item .env.example .env` instead of `cp`. If the execution policy blocks `npm.ps1`, invoke npm as `npm.cmd`. The migration creates the schema in the configured database. Never run it against a database unless that is intentional. All required server settings are listed in [.env.example](./.env.example); only `GEMINI_API_KEY` is optional, and the remaining optional settings have defaults.
@@ -165,7 +165,7 @@ API errors use the common envelope `{"error":{"code":"...","message":"...","deta
 
 | ID | Status | Contract endpoints | Notes |
 | --- | --- | --- | --- |
-| M1 | Implemented | `GET /health`, `GET /docs`, `GET /openapi.json` | Dependency health checks and Swagger UI/OpenAPI |
+| M1 | Implemented | `GET /health`, `GET /demo` | Dependency health checks and inline interactive tracking viewer |
 | M2 | Implemented | `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me` | Customer registration and JWT authentication |
 | M3 | Implemented | `POST /api/orders`, `GET /api/orders/:id`, `POST /api/orders/:id/status`, `POST /api/payments/webhook` | Idempotency, legal status transitions, payment gate, signed webhook |
 | M4 | Implemented | `POST /api/riders/:id/location`, `GET /api/riders/:id/offers`, `POST /api/riders/:id/offers/:offerId/accept`, `POST /api/internal/dispatch`, `POST /api/internal/offers/:offerId/expire` | Geo dispatch, capacity-safe acceptance, QStash callbacks |

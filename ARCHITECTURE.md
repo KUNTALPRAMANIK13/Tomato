@@ -11,7 +11,7 @@ flowchart LR
   QStash["Upstash QStash<br/>async dispatch + delayed expiry"]
   Gemini["Gemini API<br/>gemini-3.8-flash"]
 
-  Client -->|"HTTPS /api/*, /docs, /health"| Vercel
+  Client -->|"HTTPS /demo, /api/*, /health"| Vercel
   Vercel <-->|"parameterized pg SQL"| Neon
   Vercel <-->|"REST: GEO, location, alive"| Redis
   Vercel -->|"publish dispatch"| QStash
@@ -21,7 +21,7 @@ flowchart LR
   Vercel <-->|"support function calling"| Gemini
 ```
 
-Vercel's catch-all rewrite sends `/docs`, `/openapi.json`, `/health`, and API paths to the same Express handler. The app preserves raw request bytes for payment webhooks and QStash callbacks before JSON parsing.
+Vercel routes `/demo`, `/health`, and API paths to the same Express handler. The inline demo uses fetch and a readable stream for bearer-authenticated tracking. The app preserves raw request bytes for payment webhooks and QStash callbacks before JSON parsing.
 
 ## Data model
 
@@ -68,7 +68,7 @@ Within one database transaction, the handler inserts the event ID with `ON CONFL
 
 ### QStash dispatch and expiry
 
-Moving a paid order to READY queues an asynchronous dispatch request. The signed callback selects nearby online riders from Redis GEO, confirms a live key and database capacity, and creates a 30-second pending offer. A delayed QStash message expires an unaccepted offer and queues another dispatch attempt. QStash keeps the work durable across short-lived Vercel executions; local dispatch fallback intentionally suppresses publication.
+Moving a paid order to READY awaits QStash message publication before returning the order response; dispatch itself remains asynchronous. The signed callback selects nearby online riders from Redis GEO, confirms a live key and database capacity, and creates a 30-second pending offer. A delayed QStash message expires an unaccepted offer and queues another dispatch attempt. QStash keeps the work durable across short-lived Vercel executions; local dispatch fallback intentionally suppresses publication.
 
 ### Tracking SSE and ETA
 

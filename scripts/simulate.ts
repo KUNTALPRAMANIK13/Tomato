@@ -29,6 +29,10 @@ interface SimulationStats {
   conflicts: number;
   doubleAssignments: number | null;
   ridersWithMultipleAcceptedOffers: number | null;
+  readyOrdersWithoutOffers: number | null;
+  pendingDispatchOffers: number | null;
+  expiredDispatchOffers: number | null;
+  orderCreateRetries: number;
   latencies: number[];
   errors: string[];
   orderProcessingMs: number | null;
@@ -244,6 +248,34 @@ async function apiRequest(
   }
 }
 
+async function createOrderWithRetry(
+  baseUrl: string,
+  token: string,
+  body: string,
+  idempotencyKey: string,
+  stats: SimulationStats,
+): Promise<ApiResult> {
+  const maxRetries = 2;
+  for (let attempt = 0; ; attempt += 1) {
+    const result = await apiRequest(
+      baseUrl,
+      "/api/orders",
+      "POST",
+      token,
+      body,
+      { "Idempotency-Key": idempotencyKey },
+    );
+    if (
+      attempt >= maxRetries ||
+      (result.status < 500 && result.status !== 0)
+    ) {
+      return result;
+    }
+    stats.orderCreateRetries += 1;
+    await delay(250 * 2 ** attempt);
+  }
+}
+
 function recordResult(
   stats: SimulationStats,
   label: string,
@@ -289,10 +321,23 @@ function printSummary(
     { metric: "Payments succeeded", value: stats.paymentsSucceeded },
     { metric: "Offers accepted", value: stats.offersAccepted },
     { metric: "409 conflicts safely caught", value: stats.conflicts },
+    { metric: "Order create retries", value: stats.orderCreateRetries },
     { metric: "Double assignments", value: doubleAssignmentValue },
     {
       metric: "Riders with multiple accepted offers",
       value: stats.ridersWithMultipleAcceptedOffers ?? "NOT VERIFIED",
+    },
+    {
+      metric: "READY orders without offers",
+      value: stats.readyOrdersWithoutOffers ?? "NOT VERIFIED",
+    },
+    {
+      metric: "Pending dispatch offers",
+      value: stats.pendingDispatchOffers ?? "NOT VERIFIED",
+    },
+    {
+      metric: "Expired dispatch offers",
+      value: stats.expiredDispatchOffers ?? "NOT VERIFIED",
     },
     { metric: "Average request latency (ms)", value: average.toFixed(1) },
     {
@@ -388,8 +433,14 @@ async function auditAcceptedOffers(
   database: Pool,
   orderIds: string[],
   riderIds: string[],
-): Promise<{ doubleAssignments: number; riderReuse: number }> {
-  const [orders, riders] = await Promise.all([
+): Promise<{
+  doubleAssignments: number;
+  riderReuse: number;
+  readyOrdersWithoutOffers: number;
+  pendingOffers: number;
+  expiredOffers: number;
+}> {
+  const [orders, riders, dispatch] = await Promise.all([
     database.query<{ order_id: string; accepted_count: number }>(
       `SELECT order_id, COUNT(*)::int AS accepted_count
        FROM dispatch_offers
@@ -406,10 +457,27 @@ async function auditAcceptedOffers(
        HAVING COUNT(*) > 1`,
       [riderIds],
     ),
+    database.query<{
+      offered_orders: number;
+      pending_offers: number;
+      expired_offers: number;
+    }>(
+      `SELECT COUNT(DISTINCT order_id)::int AS offered_orders,
+              COUNT(*) FILTER (WHERE status = 'PENDING')::int AS pending_offers,
+              COUNT(*) FILTER (WHERE status = 'EXPIRED')::int AS expired_offers
+       FROM dispatch_offers
+       WHERE order_id = ANY($1::uuid[])`,
+      [orderIds],
+    ),
   ]);
+  const dispatchCounts = dispatch.rows[0];
   return {
     doubleAssignments: orders.rows.length,
     riderReuse: riders.rows.length,
+    readyOrdersWithoutOffers:
+      orderIds.length - Number(dispatchCounts?.offered_orders ?? 0),
+    pendingOffers: Number(dispatchCounts?.pending_offers ?? 0),
+    expiredOffers: Number(dispatchCounts?.expired_offers ?? 0),
   };
 }
 
@@ -517,6 +585,10 @@ async function runSimulation(config: SimulationConfig): Promise<void> {
     conflicts: 0,
     doubleAssignments: null,
     ridersWithMultipleAcceptedOffers: null,
+    readyOrdersWithoutOffers: null,
+    pendingDispatchOffers: null,
+    expiredDispatchOffers: null,
+    orderCreateRetries: 0,
     latencies: [],
     errors: [],
     orderProcessingMs: null,
@@ -610,13 +682,16 @@ async function runSimulation(config: SimulationConfig): Promise<void> {
         const customer = actors.customers[index % actors.customers.length];
         const restaurant = actors.restaurants[index % actors.restaurants.length];
         const idempotencyKey = `tomato-sim-${randomUUID()}`;
-        const response = await apiRequest(
+        const requestBody = JSON.stringify({
+          restaurant_id: restaurant.id,
+          total: 25.5,
+        });
+        const response = await createOrderWithRetry(
           config.baseUrl,
-          "/api/orders",
-          "POST",
           customer.token,
-          JSON.stringify({ restaurant_id: restaurant.id, total: 25.5 }),
-          { "Idempotency-Key": idempotencyKey },
+          requestBody,
+          idempotencyKey,
+          stats,
         );
         recordResult(stats, `Create order ${index + 1}`, response, [201]);
         if (response.status !== 201) return null;
@@ -733,6 +808,9 @@ async function runSimulation(config: SimulationConfig): Promise<void> {
     );
     stats.doubleAssignments = audit.doubleAssignments;
     stats.ridersWithMultipleAcceptedOffers = audit.riderReuse;
+    stats.readyOrdersWithoutOffers = audit.readyOrdersWithoutOffers;
+    stats.pendingDispatchOffers = audit.pendingOffers;
+    stats.expiredDispatchOffers = audit.expiredOffers;
     if (audit.doubleAssignments > 0) {
       stats.errors.push(
         `Double-assignment invariant failed for ${audit.doubleAssignments} order(s)`,
