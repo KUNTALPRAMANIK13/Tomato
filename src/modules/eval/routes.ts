@@ -1,10 +1,11 @@
 import { Router } from "express";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { env } from "../../config/env.js";
 import { pool } from "../../db/pool.js";
 import { validate } from "../../middleware/validate.js";
 import { signToken } from "../auth/jwt.js";
+import { authenticate } from "../auth/middleware.js";
 import type { Role } from "../auth/types.js";
 import { AppError } from "../../utils/app-error.js";
 import { asyncHandler } from "../../utils/async-handler.js";
@@ -21,6 +22,24 @@ const actorsSchema = z
       })
       .strict(),
     rider_capacity: z.number().int().min(1).max(100),
+  })
+  .strict();
+
+const paymentSignatureSchema = z
+  .object({
+    id: z.string().min(1),
+    type: z.literal("payment.succeeded"),
+    data: z
+      .object({
+        order_id: z.uuid(),
+        amount: z
+          .number()
+          .finite()
+          .min(0)
+          .max(9_999_999_999.99)
+          .refine((amount) => Number(amount.toFixed(2)) === amount),
+      })
+      .strict(),
   })
   .strict();
 
@@ -56,7 +75,7 @@ evalRouter.post(
       const id = randomUUID();
       return {
         id,
-        token: signToken({ id, role: "rider" }),
+        token: signToken({ id, role: "rider", evalActor: true }),
         capacity: input.rider_capacity,
         lat: offsetCoordinate(input.near.lat, index, 0.0007),
         lng: offsetLongitude(input.near.lng, index + 3, 0.0007),
@@ -68,7 +87,7 @@ evalRouter.post(
         const id = randomUUID();
         return {
           id,
-          token: signToken({ id, role: "restaurant" }),
+          token: signToken({ id, role: "restaurant", evalActor: true }),
           name: `Eval Restaurant ${index + 1}`,
           lat: offsetCoordinate(input.near.lat, index + 2, 0.001),
           lng: offsetLongitude(input.near.lng, index + 6, 0.001),
@@ -77,7 +96,10 @@ evalRouter.post(
     );
     const customers = Array.from({ length: input.customers }, () => {
       const id = randomUUID();
-      return { id, token: signToken({ id, role: "customer" }) };
+      return {
+        id,
+        token: signToken({ id, role: "customer", evalActor: true }),
+      };
     });
     const riders: Actor[] = riderRecords.map(({ id, token, capacity }) => ({
       id,
@@ -144,6 +166,68 @@ evalRouter.post(
       riders: asRole(riders, "rider"),
       restaurants: asRole(restaurants, "restaurant"),
       customers: asRole(customers, "customer"),
+    });
+  }),
+);
+
+evalRouter.post(
+  "/payment-signature",
+  (req, res, next) => {
+    if (env.ENABLE_EVAL_HOOKS !== "true") {
+      next(new AppError(404, "NOT_FOUND", "Route not found"));
+      return;
+    }
+    next();
+  },
+  authenticate,
+  validate("body", paymentSignatureSchema),
+  asyncHandler(async (req, res) => {
+    const actor = req.user!;
+    if (actor.role !== "customer" || actor.evalActor !== true) {
+      throw new AppError(
+        403,
+        "FORBIDDEN",
+        "Only an evaluation customer can sign a test payment event",
+      );
+    }
+
+    const event = paymentSignatureSchema.parse(req.body);
+    const order = await pool.query<{
+      customer_id: string;
+      total: string;
+      status: string;
+      payment_status: string;
+    }>(
+      "SELECT customer_id, total, status, payment_status FROM orders WHERE id = $1",
+      [event.data.order_id],
+    );
+    const orderRow = order.rows[0];
+    if (!orderRow || orderRow.customer_id !== actor.id) {
+      throw new AppError(404, "ORDER_NOT_FOUND", "Evaluation order not found");
+    }
+    if (Number(orderRow.total) !== event.data.amount) {
+      throw new AppError(
+        409,
+        "PAYMENT_AMOUNT_MISMATCH",
+        "The payment amount does not match the order total",
+      );
+    }
+    if (orderRow.status !== "PLACED" || orderRow.payment_status !== "PENDING") {
+      throw new AppError(
+        409,
+        "TEST_PAYMENT_NOT_ALLOWED",
+        "A test payment can only be signed for an unpaid PLACED evaluation order",
+      );
+    }
+
+    const body = JSON.stringify(event);
+    const timestamp = Math.floor(Date.now() / 1000).toString();
+    const digest = createHmac("sha256", env.PAYMENT_WEBHOOK_SECRET)
+      .update(`${timestamp}.${body}`)
+      .digest("hex");
+    res.json({
+      body,
+      signature: `t=${timestamp},v1=${digest}`,
     });
   }),
 );

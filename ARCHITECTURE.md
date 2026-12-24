@@ -21,7 +21,7 @@ flowchart LR
   Vercel <-->|"support function calling"| Gemini
 ```
 
-Vercel routes `/demo`, `/health`, and API paths to the same Express handler. The inline demo uses fetch and a readable stream for bearer-authenticated tracking. The app preserves raw request bytes for payment webhooks and QStash callbacks before JSON parsing.
+Vercel routes `/demo`, `/health`, and API paths to the same Express handler. `/demo` serves an inline guided API runner and evaluation scorecard without requiring static asset paths. The eval-only payment signer requires an evaluation-customer JWT, checks order ownership and exact amount, and never returns `PAYMENT_WEBHOOK_SECRET`. The app preserves raw request bytes for payment webhooks and QStash callbacks before JSON parsing.
 
 ## Data model
 
