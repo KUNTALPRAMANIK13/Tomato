@@ -8,5 +8,5 @@ export const pool = new Pool({
   connectionTimeoutMillis: 10_000,
   ssl: env.DATABASE_URL.includes("localhost")
     ? undefined
-    : { rejectUnauthorized: false },
+    : { rejectUnauthorized: true },
 });

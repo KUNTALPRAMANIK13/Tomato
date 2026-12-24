@@ -42,7 +42,7 @@ On PowerShell, use `Copy-Item .env.example .env` instead of `cp`. If the executi
 
 | Variable | Purpose | Required |
 | --- | --- | --- |
-| `DATABASE_URL` | Neon pooled PostgreSQL connection string | Yes |
+| `DATABASE_URL` | Neon pooled PostgreSQL connection string; use `sslmode=verify-full` | Yes |
 | `UPSTASH_REDIS_REST_URL` | Upstash Redis REST endpoint | Yes |
 | `UPSTASH_REDIS_REST_TOKEN` | Upstash Redis REST authentication | Yes |
 | `QSTASH_TOKEN` | Publish dispatch and delayed-expiry messages | Yes |

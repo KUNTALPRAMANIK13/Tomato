@@ -493,7 +493,7 @@ function createDatabasePool(databaseUrl: string): Pool {
     connectionTimeoutMillis: 5_000,
     ssl: databaseUrl.includes("localhost")
       ? undefined
-      : { rejectUnauthorized: false },
+      : { rejectUnauthorized: true },
   });
 }
 
