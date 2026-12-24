@@ -173,7 +173,7 @@ API errors use the common envelope `{"error":{"code":"...","message":"...","deta
 | M6 | Implemented; gated | `POST /api/eval/actors` | Creates temporary test actors only when `ENABLE_EVAL_HOOKS=true` |
 | M7 | Implemented; Gemini optional | `POST /api/support/ask` | Tool calling with deterministic tool-backed fallback |
 | G1 | Added; opt-in integration run | `npm run test:race` | Concurrent assignment, capacity, order-idempotency, and webhook invariants; skipped unless explicitly enabled |
-| G2 | Added | `npm run simulate` | Bounded API simulator; `dry-dispatch` avoids READY/QStash and full mode caps READY transitions |
+| G2 | Added | `npm run simulate` | Bounded API simulator; `dry-dispatch` seeds READY offers without QStash, full mode caps READY transitions |
 
 ## Race tests and simulator
 
@@ -186,13 +186,15 @@ RUN_INTEGRATION_TESTS=true npm run test:race
 
 The first command reports the integration case as skipped; the second runs it. On PowerShell, set the opt-in with `$env:RUN_INTEGRATION_TESTS="true"; npm.cmd run test:race`. The test is skipped when `NODE_ENV=production`.
 
-The simulator also writes actors/orders and requires an enabled eval endpoint and `PAYMENT_WEBHOOK_SECRET`. Start the configured API first. Its defaults are 200 orders, 100 riders, concurrency 10, and at most 10 orders advanced to `READY`. Each READY order can publish a dispatch message and a delayed expiry message; set `--max-dispatch` conservatively. `dry-dispatch` creates and pays orders, advances them to `ACCEPTED`, then stops before READY can publish QStash messages.
+The simulator writes actors, orders, and offers; set `DATABASE_URL` to the same test database used by the API, enable the eval endpoint, and provide `PAYMENT_WEBHOOK_SECRET`. Start the configured API first. Defaults are 300 orders, 100 riders, concurrency 25 (maximum 40), and at most 10 orders advanced through the READY route. Each READY order can publish a dispatch message and a delayed-expiry message; set `--max-dispatch` conservatively. `dry-dispatch` avoids QStash by changing accepted orders to READY and seeding test offers directly in Neon, then exercises the regular rider offer-list and accept endpoints. Use only a disposable/test database for either mode.
 
 ```bash
 npm run simulate -- --help
 npm run simulate -- --orders 5 --riders 5 --mode dry-dispatch
-npm run simulate -- --orders 20 --riders 10 --concurrency 5 --mode full --max-dispatch 2
+npm run simulate -- --orders 300 --riders 100 --concurrency 25 --mode full --max-dispatch 10
 ```
+
+The summary reports total elapsed time separately from order processing time, average request latency, API conflicts/errors, and a direct Neon audit of accepted-offer double assignments and rider capacity reuse. It fails if the audit finds either invariant violation; it does not guarantee a particular runtime on every deployment.
 
 ## AI usage log
 

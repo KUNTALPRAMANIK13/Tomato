@@ -1,5 +1,6 @@
 import "dotenv/config";
 import { createHmac, randomUUID } from "node:crypto";
+import { Pool } from "pg";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 
@@ -26,8 +27,27 @@ interface SimulationStats {
   paymentsSucceeded: number;
   offersAccepted: number;
   conflicts: number;
+  doubleAssignments: number | null;
+  ridersWithMultipleAcceptedOffers: number | null;
   latencies: number[];
   errors: string[];
+  orderProcessingMs: number | null;
+}
+
+interface DispatchActor {
+  id: string;
+  token: string;
+}
+
+interface SimOrder {
+  id: string;
+  restaurant: DispatchActor;
+}
+
+interface DbOffer {
+  id: string;
+  order_id: string;
+  rider_id: string;
 }
 
 const actorsSchema = z.object({
@@ -95,7 +115,7 @@ function readConfig(args: string[]): SimulationConfig {
   const orders = parseInteger(
     options.get("--orders") ?? process.env.SIMULATE_ORDERS,
     "--orders",
-    200,
+    300,
     1000,
   );
   const riders = parseInteger(
@@ -107,11 +127,11 @@ function readConfig(args: string[]): SimulationConfig {
   const concurrency = parseInteger(
     options.get("--concurrency") ?? process.env.SIMULATE_CONCURRENCY,
     "--concurrency",
-    10,
-    50,
+    25,
+    40,
   );
   if (concurrency < 1) {
-    throw new Error("--concurrency must be an integer from 1 to 50");
+    throw new Error("--concurrency must be an integer from 1 to 40");
   }
   const maxDispatch = parseInteger(
     options.get("--max-dispatch") ?? process.env.SIMULATE_MAX_DISPATCH,
@@ -151,11 +171,11 @@ function printHelp(): void {
   console.log(
     [
       "Tomato Live simulator",
-      "Options: --orders 200 --riders 100 --base-url URL --concurrency 10",
+      "Options: --orders 300 --riders 100 --base-url URL --concurrency 25",
       "         --mode full|dry-dispatch --max-dispatch 10",
+      "Concurrency is bounded to 1..40. Dry mode uses Neon-seeded offers and sends no QStash messages.",
       "Defaults can also be set with SIMULATE_ORDERS, SIMULATE_RIDERS,",
       "SIMULATE_CONCURRENCY, SIMULATE_MODE, SIMULATE_MAX_DISPATCH, and BASE_URL.",
-      "dry-dispatch stops after ACCEPTED because READY queues QStash dispatch.",
     ].join("\n"),
   );
 }
@@ -198,6 +218,7 @@ async function apiRequest(
       method,
       headers,
       body,
+      signal: AbortSignal.timeout(20_000),
     });
     const text = await response.text();
     let responseBody: unknown = null;
@@ -248,23 +269,243 @@ function signatureFor(body: string, secret: string): string {
   return `t=${timestamp},v1=${digest}`;
 }
 
-function printSummary(stats: SimulationStats): void {
+function printSummary(
+  stats: SimulationStats,
+  totalElapsedMs: number,
+): void {
   const average =
     stats.latencies.length === 0
       ? 0
       : stats.latencies.reduce((sum, latency) => sum + latency, 0) /
         stats.latencies.length;
+  const doubleAssignmentValue =
+    stats.doubleAssignments === null
+      ? "NOT VERIFIED"
+      : stats.doubleAssignments === 0
+        ? "0 (PASS)"
+        : `${stats.doubleAssignments} (FAIL)`;
   console.table([
     { metric: "Orders placed", value: stats.ordersPlaced },
     { metric: "Payments succeeded", value: stats.paymentsSucceeded },
     { metric: "Offers accepted", value: stats.offersAccepted },
     { metric: "409 conflicts safely caught", value: stats.conflicts },
+    { metric: "Double assignments", value: doubleAssignmentValue },
+    {
+      metric: "Riders with multiple accepted offers",
+      value: stats.ridersWithMultipleAcceptedOffers ?? "NOT VERIFIED",
+    },
     { metric: "Average request latency (ms)", value: average.toFixed(1) },
+    {
+      metric: "Order processing time (s)",
+      value:
+        stats.orderProcessingMs === null
+          ? "INCOMPLETE"
+          : (stats.orderProcessingMs / 1000).toFixed(1),
+    },
+    { metric: "Total elapsed time (s)", value: (totalElapsedMs / 1000).toFixed(1) },
     { metric: "Errors", value: stats.errors.length },
   ]);
   if (stats.errors.length > 0) {
     console.error("Simulation errors:");
     for (const error of stats.errors) console.error(`- ${error}`);
+  }
+}
+
+function createDatabasePool(databaseUrl: string): Pool {
+  return new Pool({
+    connectionString: databaseUrl,
+    max: 5,
+    idleTimeoutMillis: 10_000,
+    connectionTimeoutMillis: 5_000,
+    ssl: databaseUrl.includes("localhost")
+      ? undefined
+      : { rejectUnauthorized: false },
+  });
+}
+
+async function createDryDispatchOffers(
+  database: Pool,
+  orders: SimOrder[],
+  riders: DispatchActor[],
+): Promise<DbOffer[]> {
+  if (orders.length === 0 || riders.length === 0) return [];
+
+  const client = await database.connect();
+  try {
+    await client.query("BEGIN");
+    const orderIds = orders.map((order) => order.id);
+    const transitioned = await client.query<{ id: string }>(
+      `UPDATE orders
+       SET status = 'READY', updated_at = NOW()
+       WHERE id = ANY($1::uuid[]) AND status = 'ACCEPTED'
+       RETURNING id`,
+      [orderIds],
+    );
+    if (transitioned.rowCount !== orders.length) {
+      throw new Error(
+        `Dry-dispatch expected ${orders.length} ACCEPTED orders in DATABASE_URL; found ${transitioned.rowCount}`,
+      );
+    }
+
+    await client.query(
+      `INSERT INTO order_status_history (order_id, from_status, to_status, changed_by)
+       SELECT id, 'ACCEPTED', 'READY', restaurant_id
+       FROM orders
+       WHERE id = ANY($1::uuid[])`,
+      [orderIds],
+    );
+
+    const offerPlan = orders.map((order, index) => ({
+      orderId: order.id,
+      riderId: riders[index % riders.length].id,
+    }));
+    offerPlan.push({
+      orderId: orders[0].id,
+      riderId: riders.length > 1 ? riders[1].id : riders[0].id,
+    });
+
+    const inserted = await client.query<DbOffer>(
+      `INSERT INTO dispatch_offers (order_id, rider_id, status, expires_at)
+       SELECT planned.order_id, planned.rider_id, 'PENDING', NOW() + interval '10 minutes'
+       FROM unnest($1::uuid[], $2::uuid[]) AS planned(order_id, rider_id)
+       RETURNING id, order_id, rider_id`,
+      [
+        offerPlan.map((offer) => offer.orderId),
+        offerPlan.map((offer) => offer.riderId),
+      ],
+    );
+    await client.query("COMMIT");
+    return inserted.rows;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function auditAcceptedOffers(
+  database: Pool,
+  orderIds: string[],
+  riderIds: string[],
+): Promise<{ doubleAssignments: number; riderReuse: number }> {
+  const [orders, riders] = await Promise.all([
+    database.query<{ order_id: string; accepted_count: number }>(
+      `SELECT order_id, COUNT(*)::int AS accepted_count
+       FROM dispatch_offers
+       WHERE status = 'ACCEPTED' AND order_id = ANY($1::uuid[])
+       GROUP BY order_id
+       HAVING COUNT(*) > 1`,
+      [orderIds],
+    ),
+    database.query<{ rider_id: string; accepted_count: number }>(
+      `SELECT rider_id, COUNT(*)::int AS accepted_count
+       FROM dispatch_offers
+       WHERE status = 'ACCEPTED' AND rider_id = ANY($1::uuid[])
+       GROUP BY rider_id
+       HAVING COUNT(*) > 1`,
+      [riderIds],
+    ),
+  ]);
+  return {
+    doubleAssignments: orders.rows.length,
+    riderReuse: riders.rows.length,
+  };
+}
+
+async function refreshRiderLocations(
+  config: SimulationConfig,
+  stats: SimulationStats,
+  riders: DispatchActor[],
+  step: number,
+): Promise<void> {
+  await mapConcurrent(riders, config.concurrency, async (rider, index) => {
+    const drift = ((step % 5) - 2) * 0.00003;
+    const response = await apiRequest(
+      config.baseUrl,
+      `/api/riders/${rider.id}/location`,
+      "POST",
+      rider.token,
+      JSON.stringify({
+        lat: 22.5 + (index % 10) * 0.00015 + drift,
+        lng: 88.3 + (Math.floor(index / 10) % 10) * 0.00015 - drift,
+      }),
+    );
+    recordResult(stats, `Refresh location for rider ${rider.id}`, response, [200]);
+  });
+}
+
+async function pollAndAcceptOffers(
+  config: SimulationConfig,
+  stats: SimulationStats,
+  riders: Array<DispatchActor & { id: string }>,
+  targetOrderIds: Set<string>,
+): Promise<void> {
+  if (targetOrderIds.size === 0) return;
+
+  const acceptedOrderIds = new Set<string>();
+  const attemptedOfferIds = new Set<string>();
+  const deadline = Date.now() + 60_000;
+  const successfulTarget = Math.min(targetOrderIds.size, riders.length);
+  let lastLocationRefresh = Date.now();
+  let locationStep = 1;
+
+  while (Date.now() < deadline && acceptedOrderIds.size < successfulTarget) {
+    if (Date.now() - lastLocationRefresh >= 20_000) {
+      await refreshRiderLocations(config, stats, riders, locationStep);
+      locationStep += 1;
+      lastLocationRefresh = Date.now();
+    }
+    const listed = await mapConcurrent(
+      riders,
+      config.concurrency,
+      async (rider) => {
+        const response = await apiRequest(
+          config.baseUrl,
+          `/api/riders/${rider.id}/offers`,
+          "GET",
+          rider.token,
+        );
+        recordResult(stats, `Poll offers for rider ${rider.id}`, response, [200]);
+        if (response.status !== 200) return [];
+        const parsed = offersSchema.safeParse(response.body);
+        if (!parsed.success) {
+          stats.errors.push(`Poll offers for rider ${rider.id}: invalid response`);
+          return [];
+        }
+        return parsed.data.offers.map((offer) => ({
+          ...offer,
+          riderId: rider.id,
+          riderToken: rider.token,
+        }));
+      },
+    );
+
+    const pending = listed
+      .flat()
+      .filter((offer) => !attemptedOfferIds.has(offer.offer_id));
+    for (const offer of pending) attemptedOfferIds.add(offer.offer_id);
+    await mapConcurrent(pending, config.concurrency, async (offer) => {
+      const response = await apiRequest(
+        config.baseUrl,
+        `/api/riders/${offer.riderId}/offers/${offer.offer_id}/accept`,
+        "POST",
+        offer.riderToken,
+      );
+      recordResult(stats, `Accept offer ${offer.offer_id}`, response, [200]);
+      if (response.status === 200) {
+        stats.offersAccepted += 1;
+        acceptedOrderIds.add(offer.order_id);
+      }
+    });
+
+    if (acceptedOrderIds.size < successfulTarget) await delay(1000);
+  }
+
+  if (acceptedOrderIds.size < successfulTarget) {
+    stats.errors.push(
+      `Offer polling timed out after 60s: accepted ${acceptedOrderIds.size} of ${successfulTarget} possible orders`,
+    );
   }
 }
 
@@ -274,16 +515,33 @@ async function runSimulation(config: SimulationConfig): Promise<void> {
     paymentsSucceeded: 0,
     offersAccepted: 0,
     conflicts: 0,
+    doubleAssignments: null,
+    ridersWithMultipleAcceptedOffers: null,
     latencies: [],
     errors: [],
+    orderProcessingMs: null,
   };
-  const started = performance.now();
-  const paymentSecret = process.env.PAYMENT_WEBHOOK_SECRET;
-  if (!paymentSecret) {
-    throw new Error("PAYMENT_WEBHOOK_SECRET is required to sign payment events");
-  }
+  const totalStarted = performance.now();
+  let orderStarted: number | undefined;
+  let database: Pool | undefined;
 
   try {
+    const paymentSecret = process.env.PAYMENT_WEBHOOK_SECRET;
+    const databaseUrl = process.env.DATABASE_URL;
+    if (!paymentSecret) {
+      throw new Error("PAYMENT_WEBHOOK_SECRET is required to sign payment events");
+    }
+    if (!databaseUrl) {
+      throw new Error("DATABASE_URL is required for the double-assignment audit");
+    }
+    database = createDatabasePool(databaseUrl);
+
+    const warmup = await apiRequest(config.baseUrl, "/health", "GET");
+    recordResult(stats, "Warmup GET /health", warmup, [200]);
+    if (warmup.status !== 200) {
+      throw new Error("Warmup GET /health failed; refusing to start benchmark");
+    }
+
     const actorResult = await apiRequest(
       config.baseUrl,
       "/api/eval/actors",
@@ -294,7 +552,7 @@ async function runSimulation(config: SimulationConfig): Promise<void> {
         restaurants: Math.max(1, Math.min(config.orders, config.riders)),
         customers: Math.max(1, Math.min(config.orders, config.riders)),
         near: { lat: 22.5, lng: 88.3 },
-        rider_capacity: 2,
+        rider_capacity: 1,
       }),
     );
     recordResult(stats, "Create eval actors", actorResult, [201]);
@@ -307,66 +565,72 @@ async function runSimulation(config: SimulationConfig): Promise<void> {
       throw new Error("Eval actor response did not match the API contract");
     }
     const actors = parsedActors.data;
+    const expectedOtherActors = Math.max(
+      1,
+      Math.min(config.orders, config.riders),
+    );
+    if (
+      actors.riders.length !== config.riders ||
+      actors.restaurants.length !== expectedOtherActors ||
+      actors.customers.length !== expectedOtherActors
+    ) {
+      throw new Error("Eval actor endpoint returned fewer actors than requested");
+    }
 
     await mapConcurrent(actors.riders, config.concurrency, async (rider, index) => {
-      for (let ping = 0; ping < 3; ping += 1) {
-        const lat = 22.5 + (index % 10) * 0.00015 + ping * 0.00005;
-        const lng = 88.3 + (Math.floor(index / 10) % 10) * 0.00015 + ping * 0.00005;
-        const result = await apiRequest(
-          config.baseUrl,
-          `/api/riders/${rider.id}/location`,
-          "POST",
-          rider.token,
-          JSON.stringify({ lat, lng }),
-        );
-        recordResult(stats, `Location ping rider ${rider.id}`, result, [200]);
-      }
+      const lat = 22.5 + (index % 10) * 0.00015;
+      const lng = 88.3 + (Math.floor(index / 10) % 10) * 0.00015;
+      const response = await apiRequest(
+        config.baseUrl,
+        `/api/riders/${rider.id}/location`,
+        "POST",
+        rider.token,
+        JSON.stringify({ lat, lng }),
+      );
+      recordResult(stats, `Initial location for rider ${rider.id}`, response, [200]);
     });
 
+    orderStarted = performance.now();
     const orderResults = await mapConcurrent(
       Array.from({ length: config.orders }, (_, index) => index),
       config.concurrency,
-      async (index) => {
+      async (index): Promise<SimOrder | null> => {
         const customer = actors.customers[index % actors.customers.length];
         const restaurant = actors.restaurants[index % actors.restaurants.length];
-        const key = `tomato-sim-${randomUUID()}`;
-        const result = await apiRequest(
+        const idempotencyKey = `tomato-sim-${randomUUID()}`;
+        const response = await apiRequest(
           config.baseUrl,
           "/api/orders",
           "POST",
           customer.token,
           JSON.stringify({ restaurant_id: restaurant.id, total: 25.5 }),
-          { "Idempotency-Key": key },
+          { "Idempotency-Key": idempotencyKey },
         );
-        recordResult(stats, `Create order ${index + 1}`, result, [201]);
-        if (result.status !== 201) return null;
-        const parsed = createdOrderSchema.safeParse(result.body);
+        recordResult(stats, `Create order ${index + 1}`, response, [201]);
+        if (response.status !== 201) return null;
+        const parsed = createdOrderSchema.safeParse(response.body);
         if (!parsed.success) {
           stats.errors.push(`Create order ${index + 1}: invalid success response`);
           return null;
         }
         stats.ordersPlaced += 1;
-        return {
-          id: parsed.data.id,
-          customer,
-          restaurant,
-        };
+        return { id: parsed.data.id, restaurant };
       },
     );
-    const placedOrders = orderResults.filter(
-      (order): order is NonNullable<typeof order> => order !== null,
+    const placed = orderResults.filter(
+      (order): order is SimOrder => order !== null,
     );
 
-    const paidOrders = await mapConcurrent(
-      placedOrders,
+    const paidResults = await mapConcurrent(
+      placed,
       config.concurrency,
-      async (order) => {
+      async (order): Promise<SimOrder | null> => {
         const body = JSON.stringify({
           id: `sim-payment-${randomUUID()}`,
           type: "payment.succeeded",
           data: { order_id: order.id, amount: 25.5 },
         });
-        const result = await apiRequest(
+        const response = await apiRequest(
           config.baseUrl,
           "/api/payments/webhook",
           "POST",
@@ -374,100 +638,118 @@ async function runSimulation(config: SimulationConfig): Promise<void> {
           body,
           { "X-Signature": signatureFor(body, paymentSecret) },
         );
-        recordResult(stats, `Payment for order ${order.id}`, result, [200]);
-        if (result.status !== 200) return null;
+        recordResult(stats, `Payment for order ${order.id}`, response, [200]);
+        if (response.status !== 200) return null;
         stats.paymentsSucceeded += 1;
         return order;
       },
     );
-    const paid = paidOrders.filter(
-      (order): order is NonNullable<typeof order> => order !== null,
+    const paid = paidResults.filter(
+      (order): order is SimOrder => order !== null,
     );
 
-    const acceptedOrders = await mapConcurrent(
+    const acceptedResults = await mapConcurrent(
       paid,
       config.concurrency,
-      async (order) => {
-        const result = await apiRequest(
+      async (order): Promise<SimOrder | null> => {
+        const response = await apiRequest(
           config.baseUrl,
           `/api/orders/${order.id}/status`,
           "POST",
           order.restaurant.token,
           JSON.stringify({ status: "ACCEPTED" }),
         );
-        recordResult(stats, `Accept order ${order.id}`, result, [200]);
-        return result.status === 200 ? order : null;
+        recordResult(stats, `Accept order ${order.id}`, response, [200]);
+        return response.status === 200 ? order : null;
       },
     );
-    const accepted = acceptedOrders.filter(
-      (order): order is NonNullable<typeof order> => order !== null,
+    const accepted = acceptedResults.filter(
+      (order): order is SimOrder => order !== null,
     );
-
-    const dispatchLimit =
-      config.mode === "full"
-        ? Math.min(config.maxDispatch, accepted.length)
-        : 0;
-    const dispatchOrders = accepted.slice(0, dispatchLimit);
-    await mapConcurrent(dispatchOrders, config.concurrency, async (order) => {
-      const result = await apiRequest(
-        config.baseUrl,
-        `/api/orders/${order.id}/status`,
-        "POST",
-        order.restaurant.token,
-        JSON.stringify({ status: "READY" }),
-      );
-      recordResult(stats, `Ready order ${order.id}`, result, [200]);
-    });
-
-    if (dispatchOrders.length > 0) {
-      const acceptedOfferIds = new Set<string>();
-      let emptyPolls = 0;
-      for (let round = 0; round < 8 && emptyPolls < 3; round += 1) {
-        await delay(round === 0 ? 1200 : 1000);
-        let foundNewOffer = false;
-        await mapConcurrent(actors.riders, config.concurrency, async (rider) => {
-          const listed = await apiRequest(
-            config.baseUrl,
-            `/api/riders/${rider.id}/offers`,
-            "GET",
-            rider.token,
-          );
-          recordResult(stats, `Poll offers for rider ${rider.id}`, listed, [200]);
-          if (listed.status !== 200) return;
-          const parsed = offersSchema.safeParse(listed.body);
-          if (!parsed.success) {
-            stats.errors.push(`Poll offers for rider ${rider.id}: invalid response`);
-            return;
-          }
-          for (const offer of parsed.data.offers) {
-            if (acceptedOfferIds.has(offer.offer_id)) continue;
-            foundNewOffer = true;
-            acceptedOfferIds.add(offer.offer_id);
-            const result = await apiRequest(
-              config.baseUrl,
-              `/api/riders/${rider.id}/offers/${offer.offer_id}/accept`,
-              "POST",
-              rider.token,
-            );
-            recordResult(stats, `Accept offer ${offer.offer_id}`, result, [200]);
-            if (result.status === 200) stats.offersAccepted += 1;
-          }
-        });
-        emptyPolls = foundNewOffer ? 0 : emptyPolls + 1;
-      }
-    }
+    let readyOrders: SimOrder[];
 
     if (config.mode === "dry-dispatch") {
-      console.log("Dry-dispatch mode stopped at ACCEPTED; no READY transitions or QStash messages were triggered.");
-    } else {
+      const seededOffers = await createDryDispatchOffers(
+        database,
+        accepted,
+        actors.riders,
+      );
+      readyOrders = accepted;
       console.log(
-        `Dispatch cap: ${dispatchOrders.length} of ${accepted.length} accepted orders were advanced to READY (max-dispatch=${config.maxDispatch}).`,
+        `Dry-dispatch seeded ${seededOffers.length} test offers in Neon; no QStash endpoints were called.`,
+      );
+    } else {
+      const dispatchLimit = Math.min(config.maxDispatch, accepted.length);
+      const candidates = accepted.slice(0, dispatchLimit);
+      if (candidates.length > 0) {
+        await refreshRiderLocations(config, stats, actors.riders, 1);
+      }
+      const readyResults = await mapConcurrent(
+        candidates,
+        config.concurrency,
+        async (order): Promise<SimOrder | null> => {
+          const response = await apiRequest(
+            config.baseUrl,
+            `/api/orders/${order.id}/status`,
+            "POST",
+            order.restaurant.token,
+            JSON.stringify({ status: "READY" }),
+          );
+          recordResult(stats, `Ready order ${order.id}`, response, [200]);
+          return response.status === 200 ? order : null;
+        },
+      );
+      readyOrders = readyResults.filter(
+        (order): order is SimOrder => order !== null,
+      );
+      console.log(
+        `QStash dispatch cap: ${readyOrders.length} of ${accepted.length} accepted orders were advanced to READY (max-dispatch=${config.maxDispatch}).`,
       );
     }
+
+    await pollAndAcceptOffers(
+      config,
+      stats,
+      actors.riders,
+      new Set(readyOrders.map((order) => order.id)),
+    );
+
+    const audit = await auditAcceptedOffers(
+      database,
+      readyOrders.map((order) => order.id),
+      actors.riders.map((rider) => rider.id),
+    );
+    stats.doubleAssignments = audit.doubleAssignments;
+    stats.ridersWithMultipleAcceptedOffers = audit.riderReuse;
+    if (audit.doubleAssignments > 0) {
+      stats.errors.push(
+        `Double-assignment invariant failed for ${audit.doubleAssignments} order(s)`,
+      );
+    }
+    if (audit.riderReuse > 0) {
+      stats.errors.push(
+        `${audit.riderReuse} rider(s) accepted multiple offers despite capacity 1`,
+      );
+    }
+    stats.orderProcessingMs = performance.now() - orderStarted;
+  } catch (error) {
+    stats.errors.push(
+      `Fatal: ${error instanceof Error ? error.message : "unknown error"}`,
+    );
+    throw error;
   } finally {
-    console.log(`Elapsed: ${((performance.now() - started) / 1000).toFixed(1)}s`);
-    printSummary(stats);
+    if (database) {
+      try {
+        await database.end();
+      } catch (error) {
+        stats.errors.push(
+          `Close audit database pool: ${error instanceof Error ? error.message : "unknown error"}`,
+        );
+      }
+    }
+    printSummary(stats, performance.now() - totalStarted);
   }
+
   if (stats.errors.length > 0) process.exitCode = 1;
 }
 
