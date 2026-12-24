@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { env } from "../../config/env.js";
 import { pool } from "../../db/pool.js";
@@ -51,56 +52,81 @@ evalRouter.post(
   validate("body", actorsSchema),
   asyncHandler(async (req, res) => {
     const input = actorsSchema.parse(req.body);
-    const riders: Actor[] = [];
-    const restaurants: Actor[] = [];
-    const customers: Actor[] = [];
+    const riderRecords = Array.from({ length: input.riders }, (_, index) => {
+      const id = randomUUID();
+      return {
+        id,
+        token: signToken({ id, role: "rider" }),
+        capacity: input.rider_capacity,
+        lat: offsetCoordinate(input.near.lat, index, 0.0007),
+        lng: offsetLongitude(input.near.lng, index + 3, 0.0007),
+      };
+    });
+    const restaurantRecords = Array.from(
+      { length: input.restaurants },
+      (_, index) => {
+        const id = randomUUID();
+        return {
+          id,
+          token: signToken({ id, role: "restaurant" }),
+          name: `Eval Restaurant ${index + 1}`,
+          lat: offsetCoordinate(input.near.lat, index + 2, 0.001),
+          lng: offsetLongitude(input.near.lng, index + 6, 0.001),
+        };
+      },
+    );
+    const customers = Array.from({ length: input.customers }, () => {
+      const id = randomUUID();
+      return { id, token: signToken({ id, role: "customer" }) };
+    });
+    const riders: Actor[] = riderRecords.map(({ id, token, capacity }) => ({
+      id,
+      token,
+      capacity,
+    }));
+    const restaurants: Actor[] = restaurantRecords.map(({ id, token }) => ({
+      id,
+      token,
+    }));
     const client = await pool.connect();
 
     try {
       await client.query("BEGIN");
-      for (let index = 0; index < input.riders; index += 1) {
-        const location = [
-          offsetCoordinate(input.near.lat, index, 0.0007),
-          offsetLongitude(input.near.lng, index + 3, 0.0007),
-        ];
-        const user = await client.query<{ id: string }>(
-          "INSERT INTO users (role) VALUES ('rider') RETURNING id",
-        );
-        const id = user.rows[0].id;
-        await client.query(
-          "INSERT INTO riders (user_id, capacity, is_online, last_seen_at, lat, lng) VALUES ($1, $2, true, now(), $3, $4)",
-          [id, input.rider_capacity, ...location],
-        );
-        riders.push({
-          id,
-          token: signToken({ id, role: "rider" }),
-          capacity: input.rider_capacity,
-        });
-      }
-
-      for (let index = 0; index < input.restaurants; index += 1) {
-        const location = [
-          offsetCoordinate(input.near.lat, index + 2, 0.001),
-          offsetLongitude(input.near.lng, index + 6, 0.001),
-        ];
-        const user = await client.query<{ id: string }>(
-          "INSERT INTO users (role) VALUES ('restaurant') RETURNING id",
-        );
-        const id = user.rows[0].id;
-        await client.query(
-          "INSERT INTO restaurants (user_id, name, lat, lng) VALUES ($1, $2, $3, $4)",
-          [id, `Eval Restaurant ${index + 1}`, ...location],
-        );
-        restaurants.push({ id, token: signToken({ id, role: "restaurant" }) });
-      }
-
-      for (let index = 0; index < input.customers; index += 1) {
-        const user = await client.query<{ id: string }>(
-          "INSERT INTO users (role) VALUES ('customer') RETURNING id",
-        );
-        const id = user.rows[0].id;
-        customers.push({ id, token: signToken({ id, role: "customer" }) });
-      }
+      const allActors = [
+        ...riderRecords.map(({ id }) => ({ id, role: "rider" as const })),
+        ...restaurantRecords.map(({ id }) => ({ id, role: "restaurant" as const })),
+        ...customers.map(({ id }) => ({ id, role: "customer" as const })),
+      ];
+      await client.query(
+        `INSERT INTO users (id, role)
+         SELECT actor.id, actor.role
+         FROM unnest($1::uuid[], $2::user_role[]) AS actor(id, role)`,
+        [allActors.map(({ id }) => id), allActors.map(({ role }) => role)],
+      );
+      await client.query(
+        `INSERT INTO riders (user_id, capacity, is_online, last_seen_at, lat, lng)
+         SELECT actor.user_id, actor.capacity, true, now(), actor.lat, actor.lng
+         FROM unnest($1::uuid[], $2::int[], $3::float8[], $4::float8[])
+           AS actor(user_id, capacity, lat, lng)`,
+        [
+          riderRecords.map(({ id }) => id),
+          riderRecords.map(({ capacity }) => capacity),
+          riderRecords.map(({ lat }) => lat),
+          riderRecords.map(({ lng }) => lng),
+        ],
+      );
+      await client.query(
+        `INSERT INTO restaurants (user_id, name, lat, lng)
+         SELECT actor.user_id, actor.name, actor.lat, actor.lng
+         FROM unnest($1::uuid[], $2::text[], $3::float8[], $4::float8[])
+           AS actor(user_id, name, lat, lng)`,
+        [
+          restaurantRecords.map(({ id }) => id),
+          restaurantRecords.map(({ name }) => name),
+          restaurantRecords.map(({ lat }) => lat),
+          restaurantRecords.map(({ lng }) => lng),
+        ],
+      );
 
       await client.query("COMMIT");
     } catch (error) {

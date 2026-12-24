@@ -557,7 +557,19 @@ async function runSimulation(config: SimulationConfig): Promise<void> {
     );
     recordResult(stats, "Create eval actors", actorResult, [201]);
     if (actorResult.status !== 201) {
-      throw new Error("Could not provision actors; check ENABLE_EVAL_HOOKS and API logs");
+      if (actorResult.status === 0) {
+        throw new Error(
+          `POST /api/eval/actors returned no HTTP response (${actorResult.networkError ?? "network error"}); check Vercel function logs and Neon connectivity. The server may still have committed actors after the client timed out.`,
+        );
+      }
+      if (actorResult.status === 404) {
+        throw new Error(
+          "POST /api/eval/actors returned 404; set ENABLE_EVAL_HOOKS=true in the Vercel environment and redeploy.",
+        );
+      }
+      throw new Error(
+        `POST /api/eval/actors returned HTTP ${actorResult.status}: ${JSON.stringify(actorResult.body)}`,
+      );
     }
     const parsedActors = actorsSchema.safeParse(actorResult.body);
     if (!parsedActors.success) {
